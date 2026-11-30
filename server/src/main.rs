@@ -13,8 +13,8 @@ use nokhwa::{
     Camera,
 };
 use protocol::{
-    AudioPacket, CameraPacket, ClientInfo, ControlMessage, InputEvent, MouseBtn, SpecialKey,
-    StreamRequest, VideoFrame,
+    AudioPacket, CameraPacket, ClientInfo, ControlMessage, InputEvent, MouseBtn, RemoteShortcut,
+    SpecialKey, StreamRequest, VideoFrame,
 };
 use quinn::{Connection, Endpoint, ServerConfig};
 use std::{
@@ -40,11 +40,11 @@ pub struct ClientSession {
     pub mic_active: bool,
 }
 
-pub struct RemoteDesktopState {
-    pub client_id: Uuid,
-    pub current_frame: Arc<Mutex<Option<Arc<RenderImage>>>>,
-    pub input_tx: UnboundedSender<InputEvent>,
-    pub viewport_bounds: Arc<Mutex<Bounds<Pixels>>>,
+#[derive(Clone)]
+pub struct FramePacket {
+    pub width: u32,
+    pub height: u32,
+    pub image: Arc<RenderImage>,
 }
 
 pub enum UiCommand {
@@ -54,21 +54,493 @@ pub enum UiCommand {
 
 type ClientRegistry = Arc<DashMap<Uuid, ClientSession>>;
 
+fn system_font_name() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "Segoe UI"
+    } else if cfg!(target_os = "macos") {
+        "Helvetica Neue"
+    } else {
+        "Sans"
+    }
+}
+
+/// Ventana dedicada para cada sesión de Escritorio Remoto
+struct RemoteDesktopWindow {
+    hostname: String,
+    os: String,
+    current_frame: Arc<Mutex<Option<FramePacket>>>,
+    input_tx: UnboundedSender<InputEvent>,
+    viewport_bounds: Arc<Mutex<Bounds<Pixels>>>,
+    feedback_text: SharedString,
+    focus_handle: FocusHandle,
+}
+
+impl Focusable for RemoteDesktopWindow {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl RemoteDesktopWindow {
+    fn new(
+        info: ClientInfo,
+        conn: Connection,
+        tokio_handle: tokio::runtime::Handle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let frame_slot: Arc<Mutex<Option<FramePacket>>> = Arc::new(Mutex::new(None));
+        let frame_writer = frame_slot.clone();
+        let (input_tx, mut input_rx): (UnboundedSender<InputEvent>, UnboundedReceiver<InputEvent>) =
+            tokio::sync::mpsc::unbounded_channel();
+
+        tokio_handle.spawn(async move {
+            if let Ok((mut send, mut recv)) = conn.open_bi().await {
+                if send_stream_header(&mut send, &StreamRequest::RemoteDesktop)
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+
+                let rx_task = tokio::spawn(async move {
+                    loop {
+                        let mut len_buf = [0u8; 4];
+                        if recv.read_exact(&mut len_buf).await.is_err() {
+                            break;
+                        }
+                        let len = u32::from_be_bytes(len_buf) as usize;
+                        let mut buf = vec![0u8; len];
+                        if recv.read_exact(&mut buf).await.is_err() {
+                            break;
+                        }
+
+                        if let Ok(frame) = bincode::deserialize::<VideoFrame>(&buf) {
+                            if let Ok(dyn_img) = image::load_from_memory_with_format(
+                                &frame.jpeg_data,
+                                image::ImageFormat::Jpeg,
+                            ) {
+                                let mut rgba: RgbaImage = dyn_img.to_rgba8();
+                                for pixel in rgba.pixels_mut() {
+                                    pixel.0.swap(0, 2);
+                                }
+                                let render_img = Arc::new(RenderImage::new(vec![Frame::new(rgba)]));
+                                if let Ok(mut guard) = frame_writer.lock() {
+                                    *guard = Some(FramePacket {
+                                        width: frame.width,
+                                        height: frame.height,
+                                        image: render_img,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                });
+
+                let tx_task = tokio::spawn(async move {
+                    while let Some(ev) = input_rx.recv().await {
+                        if let Ok(encoded) = bincode::serialize(&ev) {
+                            let len = (encoded.len() as u32).to_be_bytes();
+                            if send.write_all(&len).await.is_err()
+                                || send.write_all(&encoded).await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                });
+
+                let _ = tokio::join!(rx_task, tx_task);
+            }
+        });
+
+        // Refresco de video a ~30 FPS
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(33))
+                .await;
+            let _ = this.update(cx, |_, cx| {
+                cx.notify();
+            });
+        })
+        .detach();
+
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
+
+        Self {
+            hostname: info.hostname,
+            os: info.os,
+            current_frame: frame_slot,
+            input_tx,
+            viewport_bounds: Arc::new(Mutex::new(Bounds::default())),
+            feedback_text: "Listo • Haz clic en la pantalla para controlar teclado y mouse".into(),
+            focus_handle,
+        }
+    }
+
+    fn send_shortcut(&mut self, label: &str, sc: RemoteShortcut, cx: &mut Context<Self>) {
+        let _ = self.input_tx.send(InputEvent::Shortcut(sc));
+        self.feedback_text = format!("Atajo enviado: {}", label).into();
+        cx.notify();
+    }
+
+    fn paste_server_clipboard(&mut self, cx: &mut Context<Self>) {
+        if let Some(item) = cx.read_from_clipboard() {
+            if let Some(text) = item.text() {
+                if !text.is_empty() {
+                    let chars_count = text.chars().count();
+                    let _ = self.input_tx.send(InputEvent::PasteText { text });
+                    self.feedback_text =
+                        format!("Texto pegado al cliente ({} caracteres)", chars_count).into();
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        self.feedback_text = "El portapapeles local está vacío o no contiene texto.".into();
+        cx.notify();
+    }
+
+    fn toolbar_btn(
+        &self,
+        id: &'static str,
+        label: &str,
+        bg: gpui::Rgba,
+        on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> AnyElement {
+        div()
+            .id(id)
+            .px_2p5()
+            .py_1()
+            .rounded_md()
+            .bg(bg)
+            .hover(|s| s.bg(rgb(0x3f3f46)))
+            .cursor_pointer()
+            .text_xs()
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(rgb(0xffffff))
+            .on_click(on_click)
+            .child(label.to_string())
+            .into_any_element()
+    }
+}
+
+impl Render for RemoteDesktopWindow {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let frame_pkt = self.current_frame.lock().ok().and_then(|g| g.clone());
+        let resolution_label = match &frame_pkt {
+            Some(f) => format!("{}x{}", f.width, f.height),
+            None => "Conectando...".to_string(),
+        };
+
+        let bounds_tracker = self.viewport_bounds.clone();
+
+        div()
+            .size_full()
+            .font_family(system_font_name())
+            .bg(rgb(0x09090b))
+            .text_color(rgb(0xffffff))
+            .flex()
+            .flex_col()
+            // Barra superior de controles del escritorio remoto
+            .child(
+                div()
+                    .w_full()
+                    .px_4()
+                    .py_2p5()
+                    .bg(rgb(0x18181b))
+                    .border_b_1()
+                    .border_color(rgb(0x27272a))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().w(px(8.0)).h(px(8.0)).rounded_full().bg(rgb(0x22c55e)))
+                            .child(
+                                div()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_sm()
+                                    .child(format!(
+                                        "{} ({})",
+                                        self.hostname,
+                                        self.os.to_uppercase()
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_md()
+                                    .bg(rgb(0x27272a))
+                                    .text_xs()
+                                    .text_color(rgb(0x38bdf8))
+                                    .child(resolution_label),
+                            ),
+                    )
+                    // Botones de acciones y combinaciones de teclas
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(self.toolbar_btn(
+                                "rdp-paste-srv",
+                                "Pegar Portapapeles Local",
+                                rgb(0x16a34a),
+                                cx.listener(|view, _, _, cx| {
+                                    view.paste_server_clipboard(cx);
+                                }),
+                            ))
+                            .child(self.toolbar_btn(
+                                "rdp-copy",
+                                "Copiar (Cmd/Ctrl+C)",
+                                rgb(0x27272a),
+                                cx.listener(|view, _, _, cx| {
+                                    view.send_shortcut("Copiar", RemoteShortcut::Copy, cx);
+                                }),
+                            ))
+                            .child(self.toolbar_btn(
+                                "rdp-paste",
+                                "Pegar (Cmd/Ctrl+V)",
+                                rgb(0x27272a),
+                                cx.listener(|view, _, _, cx| {
+                                    view.send_shortcut("Pegar", RemoteShortcut::Paste, cx);
+                                }),
+                            ))
+                            .child(self.toolbar_btn(
+                                "rdp-cut",
+                                "Cortar",
+                                rgb(0x27272a),
+                                cx.listener(|view, _, _, cx| {
+                                    view.send_shortcut("Cortar", RemoteShortcut::Cut, cx);
+                                }),
+                            ))
+                            .child(self.toolbar_btn(
+                                "rdp-all",
+                                "Selec. Todo",
+                                rgb(0x27272a),
+                                cx.listener(|view, _, _, cx| {
+                                    view.send_shortcut(
+                                        "Seleccionar Todo",
+                                        RemoteShortcut::SelectAll,
+                                        cx,
+                                    );
+                                }),
+                            ))
+                            .child(self.toolbar_btn(
+                                "rdp-switch",
+                                "Cambiar App",
+                                rgb(0x2563eb),
+                                cx.listener(|view, _, _, cx| {
+                                    view.send_shortcut(
+                                        "Cambiar Aplicación",
+                                        RemoteShortcut::SwitchApp,
+                                        cx,
+                                    );
+                                }),
+                            ))
+                            .child(self.toolbar_btn(
+                                "rdp-spotlight",
+                                "Spotlight / Inicio",
+                                rgb(0x2563eb),
+                                cx.listener(|view, _, _, cx| {
+                                    view.send_shortcut(
+                                        "Spotlight / Inicio",
+                                        RemoteShortcut::SpotlightOrStart,
+                                        cx,
+                                    );
+                                }),
+                            ))
+                            .child(self.toolbar_btn(
+                                "rdp-close-win",
+                                "Cerrar App (Cmd/Ctrl+W)",
+                                rgb(0x991b1b),
+                                cx.listener(|view, _, _, cx| {
+                                    view.send_shortcut(
+                                        "Cerrar Ventana",
+                                        RemoteShortcut::CloseWindow,
+                                        cx,
+                                    );
+                                }),
+                            )),
+                    ),
+            )
+            // Área de video a pantalla completa dentro de la ventana
+            .child(
+                div()
+                    .id("rdp-window-canvas")
+                    .track_focus(&self.focus_handle)
+                    .flex_1()
+                    .w_full()
+                    .bg(rgb(0x000000))
+                    .overflow_hidden()
+                    .relative()
+                    .on_mouse_move(cx.listener(|view, ev: &MouseMoveEvent, _, _| {
+                        if let Ok(b) = view.viewport_bounds.lock() {
+                            if b.size.width > px(0.0) && b.size.height > px(0.0) {
+                                let frame_opt =
+                                    view.current_frame.lock().ok().and_then(|g| g.clone());
+                                let (x_norm, y_norm) = if let Some(ref fp) = frame_opt {
+                                    // Ajuste exacto de coordenadas considerando bandas negras de ObjectFit::Contain
+                                    let vp_w: f32 = b.size.width.into();
+                                    let vp_h: f32 = b.size.height.into();
+                                    let fw = fp.width as f32;
+                                    let fh = fp.height as f32;
+                                    let scale = (vp_w / fw).min(vp_h / fh);
+                                    let disp_w = fw * scale;
+                                    let disp_h = fh * scale;
+                                    let off_x = (vp_w - disp_w) * 0.5;
+                                    let off_y = (vp_h - disp_h) * 0.5;
+                                    let mx: f32 = (ev.position.x - b.origin.x).into();
+                                    let my: f32 = (ev.position.y - b.origin.y).into();
+                                    (
+                                        ((mx - off_x) / disp_w).clamp(0.0, 1.0),
+                                        ((my - off_y) / disp_h).clamp(0.0, 1.0),
+                                    )
+                                } else {
+                                    (
+                                        ((ev.position.x - b.origin.x) / b.size.width)
+                                            .clamp(0.0, 1.0),
+                                        ((ev.position.y - b.origin.y) / b.size.height)
+                                            .clamp(0.0, 1.0),
+                                    )
+                                };
+                                let _ =
+                                    view.input_tx.send(InputEvent::MouseMove { x_norm, y_norm });
+                            }
+                        }
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|view, _ev: &MouseDownEvent, window, cx| {
+                            window.focus(&view.focus_handle, cx);
+                            let _ = view.input_tx.send(InputEvent::MouseDown {
+                                button: MouseBtn::Left,
+                            });
+                        }),
+                    )
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|view, _ev: &MouseUpEvent, _, _| {
+                            let _ = view.input_tx.send(InputEvent::MouseUp {
+                                button: MouseBtn::Left,
+                            });
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|view, _ev: &MouseDownEvent, _, _| {
+                            let _ = view.input_tx.send(InputEvent::MouseDown {
+                                button: MouseBtn::Right,
+                            });
+                        }),
+                    )
+                    .on_mouse_up(
+                        MouseButton::Right,
+                        cx.listener(|view, _ev: &MouseUpEvent, _, _| {
+                            let _ = view.input_tx.send(InputEvent::MouseUp {
+                                button: MouseBtn::Right,
+                            });
+                        }),
+                    )
+                    .on_key_down(cx.listener(|view, ev: &KeyDownEvent, _, _| {
+                        let mods = ev.keystroke.modifiers;
+                        let has_combo_mod = mods.control || mods.alt || mods.platform;
+
+                        if has_combo_mod {
+                            if let Some(ch) = ev.keystroke.key.chars().next() {
+                                if ev.keystroke.key.len() == 1 {
+                                    let _ = view.input_tx.send(InputEvent::KeyCombo {
+                                        ctrl: mods.control,
+                                        alt: mods.alt,
+                                        shift: mods.shift,
+                                        meta: mods.platform,
+                                        key_char: ch,
+                                    });
+                                    return;
+                                }
+                            }
+                        }
+
+                        if let Some(special) = map_gpui_special_key(&ev.keystroke.key) {
+                            let _ = view
+                                .input_tx
+                                .send(InputEvent::SpecialKeyPress { key: special });
+                            return;
+                        }
+
+                        if let Some(ref key_char) = ev.keystroke.key_char {
+                            if let Some(ch) = key_char.chars().next() {
+                                if !ch.is_control() {
+                                    let _ =
+                                        view.input_tx.send(InputEvent::KeyPress { key_char: ch });
+                                }
+                            }
+                        }
+                    }))
+                    .child(
+                        canvas(
+                            move |bounds, _, _| {
+                                if let Ok(mut guard) = bounds_tracker.lock() {
+                                    *guard = bounds;
+                                }
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .size_full()
+                        .absolute(),
+                    )
+                    .child(match frame_pkt {
+                        Some(fp) => div()
+                            .size_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                img(fp.image)
+                                    .size_full()
+                                    .object_fit(gpui::ObjectFit::Contain),
+                            ),
+                        None => div()
+                            .size_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_sm()
+                            .text_color(rgb(0xa1a1aa))
+                            .child("Esperando transmisión de pantalla del cliente..."),
+                    }),
+            )
+            // Barra de estado inferior de la ventana remota
+            .child(
+                div()
+                    .w_full()
+                    .px_4()
+                    .py_1p5()
+                    .bg(rgb(0x121215))
+                    .border_t_1()
+                    .border_color(rgb(0x27272a))
+                    .text_xs()
+                    .text_color(rgb(0xa1a1aa))
+                    .child(self.feedback_text.clone()),
+            )
+    }
+}
+
+/// Ventana principal de administración de clientes
 struct DashboardView {
     registry: ClientRegistry,
     selected_client: Option<Uuid>,
     cmd_tx: UnboundedSender<UiCommand>,
     tokio_handle: tokio::runtime::Handle,
-    rdp_session: Option<RemoteDesktopState>,
     copied_tag: Option<&'static str>,
     status_banner: SharedString,
-    focus_handle: FocusHandle,
-}
-
-impl Focusable for DashboardView {
-    fn focus_handle(&self, _cx: &App) -> FocusHandle {
-        self.focus_handle.clone()
-    }
 }
 
 impl DashboardView {
@@ -80,7 +552,7 @@ impl DashboardView {
     ) -> Self {
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
-                .timer(Duration::from_millis(33))
+                .timer(Duration::from_millis(500))
                 .await;
             let _ = this.update(cx, |_, cx| {
                 cx.notify();
@@ -93,87 +565,30 @@ impl DashboardView {
             selected_client: None,
             cmd_tx,
             tokio_handle,
-            rdp_session: None,
             copied_tag: None,
             status_banner: "Servidor QUIC activo en 0.0.0.0:4433".into(),
-            focus_handle: cx.focus_handle(),
         }
     }
 
-    fn launch_embedded_rdp(&mut self, client_id: Uuid, cx: &mut Context<Self>) {
+    /// Abre una ventana independiente de GPUI para controlar el escritorio del cliente
+    fn open_rdp_window(&mut self, client_id: Uuid, cx: &mut Context<Self>) {
         if let Some(session) = self.registry.get(&client_id) {
+            let info = session.info.clone();
             let conn = session.conn.clone();
-            let frame_slot: Arc<Mutex<Option<Arc<RenderImage>>>> = Arc::new(Mutex::new(None));
-            let frame_writer = frame_slot.clone();
-            let (input_tx, mut input_rx): (
-                UnboundedSender<InputEvent>,
-                UnboundedReceiver<InputEvent>,
-            ) = tokio::sync::mpsc::unbounded_channel();
+            let handle = self.tokio_handle.clone();
+            let title_name = info.hostname.clone();
 
-            self.tokio_handle.spawn(async move {
-                if let Ok((mut send, mut recv)) = conn.open_bi().await {
-                    if send_stream_header(&mut send, &StreamRequest::RemoteDesktop)
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
+            let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
+            let _ = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                |window, cx| cx.new(|cx| RemoteDesktopWindow::new(info, conn, handle, window, cx)),
+            );
 
-                    let rx_task = tokio::spawn(async move {
-                        loop {
-                            let mut len_buf = [0u8; 4];
-                            if recv.read_exact(&mut len_buf).await.is_err() {
-                                break;
-                            }
-                            let len = u32::from_be_bytes(len_buf) as usize;
-                            let mut buf = vec![0u8; len];
-                            if recv.read_exact(&mut buf).await.is_err() {
-                                break;
-                            }
-
-                            if let Ok(frame) = bincode::deserialize::<VideoFrame>(&buf) {
-                                if let Ok(dyn_img) = image::load_from_memory_with_format(
-                                    &frame.jpeg_data,
-                                    image::ImageFormat::Jpeg,
-                                ) {
-                                    let mut rgba: RgbaImage = dyn_img.to_rgba8();
-                                    for pixel in rgba.pixels_mut() {
-                                        pixel.0.swap(0, 2);
-                                    }
-                                    let render_img =
-                                        Arc::new(RenderImage::new(vec![Frame::new(rgba)]));
-                                    if let Ok(mut guard) = frame_writer.lock() {
-                                        *guard = Some(render_img);
-                                    }
-                                }
-                            }
-                        }
-                    });
-
-                    let tx_task = tokio::spawn(async move {
-                        while let Some(ev) = input_rx.recv().await {
-                            if let Ok(encoded) = bincode::serialize(&ev) {
-                                let len = (encoded.len() as u32).to_be_bytes();
-                                if send.write_all(&len).await.is_err()
-                                    || send.write_all(&encoded).await.is_err()
-                                {
-                                    break;
-                                }
-                            }
-                        }
-                    });
-
-                    let _ = tokio::join!(rx_task, tx_task);
-                }
-            });
-
-            self.rdp_session = Some(RemoteDesktopState {
-                client_id,
-                current_frame: frame_slot,
-                input_tx,
-                viewport_bounds: Arc::new(Mutex::new(Bounds::default())),
-            });
-            self.status_banner = "Sesión de escritorio remoto activa.".into();
+            self.status_banner =
+                format!("Ventana de escritorio remoto abierta para {}", title_name).into();
             cx.notify();
         }
     }
@@ -355,17 +770,30 @@ impl DashboardView {
         let body = match selected {
             Some(client) => {
                 let id = client.info.id;
-                let is_rdp_open = self
-                    .rdp_session
-                    .as_ref()
-                    .map(|s| s.client_id == id)
-                    .unwrap_or(false);
 
                 div()
                     .size_full()
                     .flex()
                     .flex_col()
-                    .gap_4()
+                    .gap_5()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xl()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .child(client.info.hostname.clone()),
+                            )
+                            .child(
+                                div().text_xs().text_color(rgb(0xa1a1aa)).child(format!(
+                                    "UUID: {} • Plataforma: {}",
+                                    id, client.info.os
+                                )),
+                            ),
+                    )
                     .child(
                         div()
                             .flex()
@@ -385,46 +813,39 @@ impl DashboardView {
                     )
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .p_3()
+                            .p_4()
                             .rounded_lg()
                             .bg(rgb(0x18181b))
                             .border_1()
                             .border_color(rgb(0x27272a))
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xe4e4e7))
+                                    .child("Sesión Remota y Periféricos Virtuales"),
+                            )
                             .child(
                                 div()
                                     .flex()
-                                    .gap_2()
-                                    .child(if !is_rdp_open {
-                                        self.action_button(
-                                            "btn-open-rdp",
-                                            "Conectar Escritorio Remoto",
-                                            rgb(0x16a34a),
-                                            cx.listener(move |view, _, _, cx| {
-                                                view.launch_embedded_rdp(id, cx);
-                                            }),
-                                        )
-                                    } else {
-                                        self.action_button(
-                                            "btn-close-rdp",
-                                            "Cerrar Escritorio Remoto",
-                                            rgb(0xdc2626),
-                                            cx.listener(move |view, _, _, cx| {
-                                                view.rdp_session = None;
-                                                view.status_banner =
-                                                    "Escritorio remoto cerrado.".into();
-                                                cx.notify();
-                                            }),
-                                        )
-                                    })
+                                    .gap_3()
+                                    .child(self.action_button(
+                                        "btn-open-rdp-win",
+                                        "Abrir Ventana de Escritorio Remoto",
+                                        rgb(0x16a34a),
+                                        cx.listener(move |view, _, _, cx| {
+                                            view.open_rdp_window(id, cx);
+                                        }),
+                                    ))
                                     .child(self.action_button(
                                         "btn-cam",
                                         if client.cam_active {
                                             "Cámara Activa"
                                         } else {
-                                            "Enviar Cámara"
+                                            "Enviar Cámara del Servidor"
                                         },
                                         rgb(0x2563eb),
                                         cx.listener(move |view, _, _, cx| {
@@ -444,7 +865,7 @@ impl DashboardView {
                                         if client.mic_active {
                                             "Micrófono Activo"
                                         } else {
-                                            "Enviar Micrófono"
+                                            "Enviar Micrófono del Servidor"
                                         },
                                         rgb(0x9333ea),
                                         cx.listener(move |view, _, _, cx| {
@@ -459,15 +880,8 @@ impl DashboardView {
                                             cx.notify();
                                         }),
                                     )),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(0xa1a1aa))
-                                    .child("Haz clic en el visor para controlar mouse y teclado"),
                             ),
                     )
-                    .child(self.render_rdp_viewport(is_rdp_open, cx))
             }
             None => div()
                 .size_full()
@@ -567,139 +981,6 @@ impl DashboardView {
             )
     }
 
-    fn render_rdp_viewport(&self, is_active: bool, cx: &mut Context<Self>) -> AnyElement {
-        if !is_active {
-            return div()
-                .flex_1()
-                .rounded_lg()
-                .bg(rgb(0x121215))
-                .border_1()
-                .border_color(rgb(0x27272a))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_sm()
-                .text_color(rgb(0x52525b))
-                .child("El visor de escritorio remoto aparecerá aquí al conectarte.")
-                .into_any_element();
-        }
-
-        let rdp = self.rdp_session.as_ref().unwrap();
-        let current_img = rdp.current_frame.lock().ok().and_then(|g| g.clone());
-        let bounds_tracker = rdp.viewport_bounds.clone();
-
-        div()
-            .id("rdp-viewport")
-            .track_focus(&self.focus_handle)
-            .flex_1()
-            .rounded_lg()
-            .bg(rgb(0x000000))
-            .border_1()
-            .border_color(rgb(0x3b82f6))
-            .overflow_hidden()
-            .relative()
-            .on_mouse_move(cx.listener(|view, ev: &MouseMoveEvent, _, _| {
-                if let Some(ref rdp) = view.rdp_session {
-                    if let Ok(b) = rdp.viewport_bounds.lock() {
-                        if b.size.width > px(0.0) && b.size.height > px(0.0) {
-                            let x_norm =
-                                ((ev.position.x - b.origin.x) / b.size.width).clamp(0.0, 1.0);
-                            let y_norm =
-                                ((ev.position.y - b.origin.y) / b.size.height).clamp(0.0, 1.0);
-                            let _ = rdp.input_tx.send(InputEvent::MouseMove { x_norm, y_norm });
-                        }
-                    }
-                }
-            }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|view, _ev: &MouseDownEvent, window, cx| {
-                    window.focus(&view.focus_handle, cx);
-                    if let Some(ref rdp) = view.rdp_session {
-                        let _ = rdp.input_tx.send(InputEvent::MouseDown {
-                            button: MouseBtn::Left,
-                        });
-                    }
-                }),
-            )
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|view, _ev: &MouseUpEvent, _, _| {
-                    if let Some(ref rdp) = view.rdp_session {
-                        let _ = rdp.input_tx.send(InputEvent::MouseUp {
-                            button: MouseBtn::Left,
-                        });
-                    }
-                }),
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(|view, _ev: &MouseDownEvent, _, _| {
-                    if let Some(ref rdp) = view.rdp_session {
-                        let _ = rdp.input_tx.send(InputEvent::MouseDown {
-                            button: MouseBtn::Right,
-                        });
-                    }
-                }),
-            )
-            .on_mouse_up(
-                MouseButton::Right,
-                cx.listener(|view, _ev: &MouseUpEvent, _, _| {
-                    if let Some(ref rdp) = view.rdp_session {
-                        let _ = rdp.input_tx.send(InputEvent::MouseUp {
-                            button: MouseBtn::Right,
-                        });
-                    }
-                }),
-            )
-            .on_key_down(cx.listener(|view, ev: &KeyDownEvent, _, _| {
-                if let Some(ref rdp) = view.rdp_session {
-                    if let Some(special) = map_gpui_special_key(&ev.keystroke.key) {
-                        let _ = rdp
-                            .input_tx
-                            .send(InputEvent::SpecialKeyPress { key: special });
-                        return;
-                    }
-                    if let Some(ref key_char) = ev.keystroke.key_char {
-                        if let Some(ch) = key_char.chars().next() {
-                            if !ch.is_control() {
-                                let _ = rdp.input_tx.send(InputEvent::KeyPress { key_char: ch });
-                            }
-                        }
-                    }
-                }
-            }))
-            .child(
-                canvas(
-                    move |bounds, _, _| {
-                        if let Ok(mut guard) = bounds_tracker.lock() {
-                            *guard = bounds;
-                        }
-                    },
-                    |_, _, _, _| {},
-                )
-                .size_full()
-                .absolute(),
-            )
-            .child(match current_img {
-                Some(frame) => div()
-                    .size_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(img(frame).size_full().object_fit(gpui::ObjectFit::Fill)),
-                None => div()
-                    .size_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_sm()
-                    .text_color(rgb(0xa1a1aa))
-                    .child("Esperando primer fotograma del cliente..."),
-            })
-            .into_any_element()
-    }
-
     fn action_button(
         &self,
         id: &'static str,
@@ -709,8 +990,8 @@ impl DashboardView {
     ) -> AnyElement {
         div()
             .id(id)
-            .px_3()
-            .py_1p5()
+            .px_3p5()
+            .py_2()
             .rounded_md()
             .bg(color)
             .cursor_pointer()
@@ -725,17 +1006,9 @@ impl DashboardView {
 
 impl Render for DashboardView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let system_font = if cfg!(target_os = "windows") {
-            "Segoe UI"
-        } else if cfg!(target_os = "macos") {
-            "Helvetica Neue"
-        } else {
-            "Sans"
-        };
-
         div()
             .size_full()
-            .font_family(system_font)
+            .font_family(system_font_name())
             .text_color(rgb(0xffffff))
             .flex()
             .flex_row()
@@ -798,7 +1071,7 @@ fn main() -> Result<()> {
     });
 
     gpui_platform::application().run(move |cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(1200.0), px(760.0)), cx);
+        let bounds = Bounds::centered(None, size(px(1060.0), px(520.0)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),

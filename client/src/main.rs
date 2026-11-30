@@ -278,8 +278,12 @@ async fn handle_remote_desktop(mut send: SendStream, mut recv: RecvStream) -> Re
                     Ok(rgba_img) => {
                         let width = rgba_img.width();
                         let height = rgba_img.height();
-                        cap_w.store(width as i32, Ordering::Relaxed);
-                        cap_h.store(height as i32, Ordering::Relaxed);
+
+                        // Mantener las dimensiones lógicas para enigo (evita desfase 2x en pantallas Retina/HiDPI)
+                        if let (Ok(lw), Ok(lh)) = (monitor.width(), monitor.height()) {
+                            cap_w.store(lw as i32, Ordering::Relaxed);
+                            cap_h.store(lh as i32, Ordering::Relaxed);
+                        }
 
                         let mut jpeg_data = Vec::new();
                         let mut encoder = JpegEncoder::new_with_quality(&mut jpeg_data, 65);
