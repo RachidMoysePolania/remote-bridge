@@ -2,6 +2,7 @@ use anyhow::Result;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use dav_server::{fakels::FakeLs, localfs::LocalFs, DavHandler};
 use enigo::{Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
+use http_body_util::BodyExt;
 use hyper::{
     body::{Body, Bytes, Frame as HyperFrame, Incoming},
     service::service_fn,
@@ -77,7 +78,6 @@ async fn main() -> Result<()> {
         .unwrap_or_else(|| "127.0.0.1:4433".to_string());
     let server_addr: SocketAddr = server_addr_str.parse()?;
 
-    // Permite pasar opcionalmente una ruta específica como 2do argumento: ./client <IP:4433> [CARPETA]
     let webdav_root = std::env::args()
         .nth(2)
         .map(PathBuf::from)
@@ -317,14 +317,12 @@ async fn handle_remote_desktop(mut send: SendStream, mut recv: RecvStream) -> Re
                         let raw_w = rgba_img.width();
                         let raw_h = rgba_img.height();
 
-                        // Coordenadas lógicas para precisión exacta del mouse en pantallas Retina
                         if let (Ok(lw), Ok(lh)) = (monitor.width(), monitor.height()) {
                             cap_w.store(lw as i32, Ordering::Relaxed);
                             cap_h.store(lh as i32, Ordering::Relaxed);
                         }
 
                         let dyn_img = image::DynamicImage::ImageRgba8(rgba_img);
-                        // Limitar ancho máximo a 1920px para eliminar saturación de red Wi-Fi manteniendo nitidez
                         let scaled_img = if raw_w > 1920 {
                             let target_h =
                                 ((raw_h as f32) * (1920.0 / raw_w as f32)).round() as u32;
@@ -530,7 +528,6 @@ async fn start_local_webdav(root_dir: PathBuf) -> Result<SocketAddr> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
 
-    // public=true, case_insensitive=true, macos=true en macOS para listar subcarpetas correctamente
     let dav_server = DavHandler::builder()
         .filesystem(LocalFs::new(
             root_dir,
@@ -539,7 +536,7 @@ async fn start_local_webdav(root_dir: PathBuf) -> Result<SocketAddr> {
             cfg!(target_os = "macos"),
         ))
         .locksystem(FakeLs::new())
-        .autoindex(true, true)
+        .autoindex(true)
         .build_handler();
 
     tokio::spawn(async move {
@@ -552,28 +549,21 @@ async fn start_local_webdav(root_dir: PathBuf) -> Result<SocketAddr> {
                         let dav = dav.clone();
                         async move {
                             let resp = dav.handle(req).await;
-                            let (mut parts, mut body) = resp.into_parts();
-                            let mut full_bytes = Vec::new();
+                            let (mut parts, body) = resp.into_parts();
+                            let full_bytes = match body.collect().await {
+                                Ok(collected) => collected.to_bytes(),
+                                Err(_) => Bytes::new(),
+                            };
 
-                            while let Some(frame_res) = body.frame().await {
-                                if let Ok(frame) = frame_res {
-                                    if let Ok(data) = frame.into_data() {
-                                        full_bytes.extend_from_slice(&data);
-                                    }
-                                }
-                            }
-
-                            // Enviar Content-Length explícito en lugar de chunked para Windows WebClient e IDEs
                             parts.headers.remove(hyper::header::TRANSFER_ENCODING);
                             parts.headers.insert(
                                 hyper::header::CONTENT_LENGTH,
                                 hyper::header::HeaderValue::from(full_bytes.len()),
                             );
 
-                            let bytes = Bytes::from(full_bytes);
                             Ok::<_, Infallible>(Response::from_parts(
                                 parts,
-                                ExactBytesBody(Some(bytes)),
+                                ExactBytesBody(Some(full_bytes)),
                             ))
                         }
                     });

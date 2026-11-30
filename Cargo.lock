@@ -865,6 +865,7 @@ dependencies = [
  "dav-server",
  "enigo",
  "hostname",
+ "http-body-util",
  "hyper",
  "hyper-util",
  "image",
