@@ -286,7 +286,7 @@ async fn handle_remote_desktop(mut send: SendStream, mut recv: RecvStream) -> Re
                         }
 
                         let mut jpeg_data = Vec::new();
-                        let mut encoder = JpegEncoder::new_with_quality(&mut jpeg_data, 65);
+                        let mut encoder = JpegEncoder::new_with_quality(&mut jpeg_data, 85);
                         let rgb_img = image::DynamicImage::ImageRgba8(rgba_img).to_rgb8();
                         encoder.encode(&rgb_img, width, height, image::ExtendedColorType::Rgb8)?;
 

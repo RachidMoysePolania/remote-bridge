@@ -64,13 +64,15 @@ fn system_font_name() -> &'static str {
     }
 }
 
-/// Ventana dedicada para cada sesión de Escritorio Remoto
+/// Ventana dedicada para cada sesión de Escritorio Remoto con reescalado nítido
 struct RemoteDesktopWindow {
     hostname: String,
     os: String,
     current_frame: Arc<Mutex<Option<FramePacket>>>,
     input_tx: UnboundedSender<InputEvent>,
     viewport_bounds: Arc<Mutex<Bounds<Pixels>>>,
+    scale_factor: Arc<Mutex<f32>>,
+    fill_screen: Arc<Mutex<bool>>,
     feedback_text: SharedString,
     focus_handle: FocusHandle,
 }
@@ -91,6 +93,15 @@ impl RemoteDesktopWindow {
     ) -> Self {
         let frame_slot: Arc<Mutex<Option<FramePacket>>> = Arc::new(Mutex::new(None));
         let frame_writer = frame_slot.clone();
+
+        let viewport_bounds = Arc::new(Mutex::new(Bounds::default()));
+        let scale_factor = Arc::new(Mutex::new(window.scale_factor()));
+        let fill_screen = Arc::new(Mutex::new(false));
+
+        let vp_for_rx = viewport_bounds.clone();
+        let sf_for_rx = scale_factor.clone();
+        let fill_for_rx = fill_screen.clone();
+
         let (input_tx, mut input_rx): (UnboundedSender<InputEvent>, UnboundedReceiver<InputEvent>) =
             tokio::sync::mpsc::unbounded_channel();
 
@@ -120,7 +131,45 @@ impl RemoteDesktopWindow {
                                 &frame.jpeg_data,
                                 image::ImageFormat::Jpeg,
                             ) {
-                                let mut rgba: RgbaImage = dyn_img.to_rgba8();
+                                // Calcular tamaño objetivo en píxeles físicos reales del servidor
+                                let (target_w, target_h) = {
+                                    let b = vp_for_rx.lock().map(|g| *g).unwrap_or_default();
+                                    let sf = sf_for_rx.lock().map(|g| *g).unwrap_or(1.0);
+                                    let fill = fill_for_rx.lock().map(|g| *g).unwrap_or(false);
+
+                                    let vp_w = f32::from(b.size.width) * sf;
+                                    let vp_h = f32::from(b.size.height) * sf;
+
+                                    if vp_w > 10.0 && vp_h > 10.0 {
+                                        let fw = frame.width as f32;
+                                        let fh = frame.height as f32;
+                                        let ratio = if fill {
+                                            (vp_w / fw).max(vp_h / fh)
+                                        } else {
+                                            (vp_w / fw).min(vp_h / fh)
+                                        };
+                                        (
+                                            (fw * ratio).round().max(1.0) as u32,
+                                            (fh * ratio).round().max(1.0) as u32,
+                                        )
+                                    } else {
+                                        (frame.width, frame.height)
+                                    }
+                                };
+
+                                // Reescalado bicúbico (CatmullRom) para máxima nitidez de texto
+                                let processed =
+                                    if target_w != frame.width || target_h != frame.height {
+                                        dyn_img.resize_exact(
+                                            target_w,
+                                            target_h,
+                                            image::imageops::FilterType::CatmullRom,
+                                        )
+                                    } else {
+                                        dyn_img
+                                    };
+
+                                let mut rgba: RgbaImage = processed.to_rgba8();
                                 for pixel in rgba.pixels_mut() {
                                     pixel.0.swap(0, 2);
                                 }
@@ -173,8 +222,10 @@ impl RemoteDesktopWindow {
             os: info.os,
             current_frame: frame_slot,
             input_tx,
-            viewport_bounds: Arc::new(Mutex::new(Bounds::default())),
-            feedback_text: "Listo • Haz clic en la pantalla para controlar teclado y mouse".into(),
+            viewport_bounds,
+            scale_factor,
+            fill_screen,
+            feedback_text: "Listo • Reescalado nítido activo".into(),
             focus_handle,
         }
     }
@@ -227,10 +278,15 @@ impl RemoteDesktopWindow {
 }
 
 impl Render for RemoteDesktopWindow {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Ok(mut sf) = self.scale_factor.lock() {
+            *sf = window.scale_factor();
+        }
+
+        let is_fill = self.fill_screen.lock().map(|g| *g).unwrap_or(false);
         let frame_pkt = self.current_frame.lock().ok().and_then(|g| g.clone());
         let resolution_label = match &frame_pkt {
-            Some(f) => format!("{}x{}", f.width, f.height),
+            Some(f) => format!("Origen: {}x{}", f.width, f.height),
             None => "Conectando...".to_string(),
         };
 
@@ -283,15 +339,37 @@ impl Render for RemoteDesktopWindow {
                                     .child(resolution_label),
                             ),
                     )
-                    // Botones de acciones y combinaciones de teclas
+                    // Botones de ajuste de pantalla y combinaciones de teclas
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_1p5()
                             .child(self.toolbar_btn(
+                                "rdp-fit-toggle",
+                                if is_fill {
+                                    "Modo: Llenar Pantalla"
+                                } else {
+                                    "Modo: Ajustar Todo"
+                                },
+                                rgb(0x0284c7),
+                                cx.listener(|view, _, _, cx| {
+                                    if let Ok(mut fill) = view.fill_screen.lock() {
+                                        *fill = !*fill;
+                                        view.feedback_text = if *fill {
+                                            "Modo Llenar Pantalla activado (sin bandas laterales)"
+                                                .into()
+                                        } else {
+                                            "Modo Ajustar Todo activado (pantalla completa visible)"
+                                                .into()
+                                        };
+                                    }
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(self.toolbar_btn(
                                 "rdp-paste-srv",
-                                "Pegar Portapapeles Local",
+                                "Pegar Portapapeles",
                                 rgb(0x16a34a),
                                 cx.listener(|view, _, _, cx| {
                                     view.paste_server_clipboard(cx);
@@ -299,7 +377,7 @@ impl Render for RemoteDesktopWindow {
                             ))
                             .child(self.toolbar_btn(
                                 "rdp-copy",
-                                "Copiar (Cmd/Ctrl+C)",
+                                "Copiar",
                                 rgb(0x27272a),
                                 cx.listener(|view, _, _, cx| {
                                     view.send_shortcut("Copiar", RemoteShortcut::Copy, cx);
@@ -307,30 +385,10 @@ impl Render for RemoteDesktopWindow {
                             ))
                             .child(self.toolbar_btn(
                                 "rdp-paste",
-                                "Pegar (Cmd/Ctrl+V)",
+                                "Pegar",
                                 rgb(0x27272a),
                                 cx.listener(|view, _, _, cx| {
                                     view.send_shortcut("Pegar", RemoteShortcut::Paste, cx);
-                                }),
-                            ))
-                            .child(self.toolbar_btn(
-                                "rdp-cut",
-                                "Cortar",
-                                rgb(0x27272a),
-                                cx.listener(|view, _, _, cx| {
-                                    view.send_shortcut("Cortar", RemoteShortcut::Cut, cx);
-                                }),
-                            ))
-                            .child(self.toolbar_btn(
-                                "rdp-all",
-                                "Selec. Todo",
-                                rgb(0x27272a),
-                                cx.listener(|view, _, _, cx| {
-                                    view.send_shortcut(
-                                        "Seleccionar Todo",
-                                        RemoteShortcut::SelectAll,
-                                        cx,
-                                    );
                                 }),
                             ))
                             .child(self.toolbar_btn(
@@ -359,7 +417,7 @@ impl Render for RemoteDesktopWindow {
                             ))
                             .child(self.toolbar_btn(
                                 "rdp-close-win",
-                                "Cerrar App (Cmd/Ctrl+W)",
+                                "Cerrar App",
                                 rgb(0x991b1b),
                                 cx.listener(|view, _, _, cx| {
                                     view.send_shortcut(
@@ -386,13 +444,18 @@ impl Render for RemoteDesktopWindow {
                             if b.size.width > px(0.0) && b.size.height > px(0.0) {
                                 let frame_opt =
                                     view.current_frame.lock().ok().and_then(|g| g.clone());
+                                let fill = view.fill_screen.lock().map(|g| *g).unwrap_or(false);
+
                                 let (x_norm, y_norm) = if let Some(ref fp) = frame_opt {
-                                    // Ajuste exacto de coordenadas considerando bandas negras de ObjectFit::Contain
                                     let vp_w: f32 = b.size.width.into();
                                     let vp_h: f32 = b.size.height.into();
                                     let fw = fp.width as f32;
                                     let fh = fp.height as f32;
-                                    let scale = (vp_w / fw).min(vp_h / fh);
+                                    let scale = if fill {
+                                        (vp_w / fw).max(vp_h / fh)
+                                    } else {
+                                        (vp_w / fw).min(vp_h / fh)
+                                    };
                                     let disp_w = fw * scale;
                                     let disp_h = fh * scale;
                                     let off_x = (vp_w - disp_w) * 0.5;
@@ -497,16 +560,19 @@ impl Render for RemoteDesktopWindow {
                         .absolute(),
                     )
                     .child(match frame_pkt {
-                        Some(fp) => div()
-                            .size_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                img(fp.image)
-                                    .size_full()
-                                    .object_fit(gpui::ObjectFit::Contain),
-                            ),
+                        Some(fp) => {
+                            let fit_mode = if is_fill {
+                                gpui::ObjectFit::Cover
+                            } else {
+                                gpui::ObjectFit::Contain
+                            };
+                            div()
+                                .size_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(img(fp.image).size_full().object_fit(fit_mode))
+                        }
                         None => div()
                             .size_full()
                             .flex()
