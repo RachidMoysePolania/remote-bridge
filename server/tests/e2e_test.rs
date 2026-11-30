@@ -1,0 +1,476 @@
+use anyhow::Result;
+use dashmap::DashMap;
+use dav_server::{fakels::FakeLs, localfs::LocalFs, DavHandler};
+use hyper::service::service_fn;
+use hyper_util::{
+    rt::{TokioExecutor, TokioIo},
+    server::conn::auto::Builder,
+};
+use protocol::{
+    AudioPacket, CameraPacket, ClientInfo, ControlMessage, InputEvent, MouseBtn, SpecialKey,
+    StreamRequest, VideoFrame,
+};
+use quinn::{ClientConfig, Connection, Endpoint, ServerConfig};
+use std::{convert::Infallible, net::SocketAddr, sync::Arc, time::Duration};
+use tempfile::TempDir;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::mpsc,
+};
+use uuid::Uuid;
+
+struct TestClientSession {
+    _info: ClientInfo,
+    conn: Connection,
+    socks_addr: SocketAddr,
+    webdav_addr: SocketAddr,
+}
+
+type TestRegistry = Arc<DashMap<Uuid, TestClientSession>>;
+
+async fn spawn_test_server() -> Result<(SocketAddr, TestRegistry)> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let cert_der = protocol::SERVER_CERT_DER.to_vec();
+    let key_der = include_bytes!("../certs/key.der").to_vec();
+    let priv_key = rustls::pki_types::PrivatePkcs8KeyDer::from(key_der);
+
+    let server_config = ServerConfig::with_single_cert(
+        vec![rustls::pki_types::CertificateDer::from(cert_der)],
+        priv_key.into(),
+    )?;
+
+    let endpoint = Endpoint::server(server_config, "127.0.0.1:0".parse()?)?;
+    let server_addr = endpoint.local_addr()?;
+    let registry: TestRegistry = Arc::new(DashMap::new());
+    let reg_clone = registry.clone();
+
+    tokio::spawn(async move {
+        while let Some(incoming) = endpoint.accept().await {
+            let reg = reg_clone.clone();
+            tokio::spawn(async move {
+                if let Ok(conn) = incoming.await {
+                    let _ = run_server_session(conn, reg).await;
+                }
+            });
+        }
+    });
+
+    Ok((server_addr, registry))
+}
+
+async fn run_server_session(conn: Connection, registry: TestRegistry) -> Result<()> {
+    let (mut send, mut recv) = conn.accept_bi().await?;
+    let buf = recv.read_to_end(4096).await?;
+    let msg: ControlMessage = bincode::deserialize(&buf)?;
+
+    let client_info = match msg {
+        ControlMessage::Register(info) => info,
+        _ => anyhow::bail!("Primer mensaje inválido"),
+    };
+
+    let client_id = client_info.id;
+    let ack = bincode::serialize(&ControlMessage::Registered {
+        assigned_session: 1,
+    })?;
+    send.write_all(&ack).await?;
+    send.finish()?;
+
+    let socks_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let webdav_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let socks_addr = socks_listener.local_addr()?;
+    let webdav_addr = webdav_listener.local_addr()?;
+
+    registry.insert(
+        client_id,
+        TestClientSession {
+            _info: client_info,
+            conn: conn.clone(),
+            socks_addr,
+            webdav_addr,
+        },
+    );
+
+    let conn_socks = conn.clone();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = socks_listener.accept().await {
+            let c = conn_socks.clone();
+            tokio::spawn(async move {
+                let mut head = [0u8; 3];
+                let _ = socket.read_exact(&mut head).await;
+                let _ = socket.write_all(&[0x05, 0x00]).await;
+
+                let mut req = [0u8; 4];
+                let _ = socket.read_exact(&mut req).await;
+                let mut ip = [0u8; 4];
+                let _ = socket.read_exact(&mut ip).await;
+                let host = std::net::Ipv4Addr::from(ip).to_string();
+                let mut port_b = [0u8; 2];
+                let _ = socket.read_exact(&mut port_b).await;
+                let port = u16::from_be_bytes(port_b);
+
+                if let Ok((mut s, mut r)) = c.open_bi().await {
+                    let encoded =
+                        bincode::serialize(&StreamRequest::SocksConnect { host, port }).unwrap();
+                    let _ = s.write_all(&(encoded.len() as u32).to_be_bytes()).await;
+                    let _ = s.write_all(&encoded).await;
+
+                    let mut st = [0u8; 1];
+                    if r.read_exact(&mut st).await.is_ok() && st[0] == 0x00 {
+                        let _ = socket
+                            .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                            .await;
+                        let mut q = tokio::io::join(r, s);
+                        let _ = tokio::io::copy_bidirectional(&mut socket, &mut q).await;
+                    }
+                }
+            });
+        }
+    });
+
+    let conn_dav = conn.clone();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = webdav_listener.accept().await {
+            let c = conn_dav.clone();
+            tokio::spawn(async move {
+                if let Ok((mut s, r)) = c.open_bi().await {
+                    let encoded = bincode::serialize(&StreamRequest::FileSystem).unwrap();
+                    let _ = s.write_all(&(encoded.len() as u32).to_be_bytes()).await;
+                    let _ = s.write_all(&encoded).await;
+                    let mut q = tokio::io::join(r, s);
+                    let _ = tokio::io::copy_bidirectional(&mut socket, &mut q).await;
+                }
+            });
+        }
+    });
+
+    let _ = conn.closed().await;
+    registry.remove(&client_id);
+    Ok(())
+}
+
+async fn spawn_test_client(
+    server_addr: SocketAddr,
+    hostname: &str,
+    workspace_dir: &std::path::Path,
+) -> Result<(
+    Uuid,
+    mpsc::UnboundedReceiver<InputEvent>,
+    mpsc::UnboundedReceiver<CameraPacket>,
+    mpsc::UnboundedReceiver<AudioPacket>,
+)> {
+    let dav_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let dav_addr = dav_listener.local_addr()?;
+    let dav_handler = DavHandler::builder()
+        .filesystem(LocalFs::new(
+            workspace_dir.to_path_buf(),
+            false,
+            false,
+            false,
+        ))
+        .locksystem(FakeLs::new())
+        .build_handler();
+
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = dav_listener.accept().await {
+            let io = TokioIo::new(stream);
+            let dav = dav_handler.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(move |req| {
+                    let d = dav.clone();
+                    async move { Ok::<_, Infallible>(d.handle(req).await) }
+                });
+                let _ = Builder::new(TokioExecutor::new())
+                    .serve_connection(io, svc)
+                    .await;
+            });
+        }
+    });
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(rustls::pki_types::CertificateDer::from(
+        protocol::SERVER_CERT_DER.to_vec(),
+    ))?;
+    let client_config = ClientConfig::with_root_certificates(Arc::new(roots))?;
+    let mut endpoint = Endpoint::client("127.0.0.1:0".parse()?)?;
+    endpoint.set_default_client_config(client_config);
+
+    let conn = endpoint.connect(server_addr, "localhost")?.await?;
+    let client_id = Uuid::new_v4();
+
+    let (mut send, mut recv) = conn.open_bi().await?;
+    let reg_msg = bincode::serialize(&ControlMessage::Register(ClientInfo {
+        id: client_id,
+        hostname: hostname.to_string(),
+        os: "macos".to_string(),
+    }))?;
+    send.write_all(&reg_msg).await?;
+    send.finish()?;
+    let _ = recv.read_to_end(4096).await?;
+
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (cam_tx, cam_rx) = mpsc::unbounded_channel();
+    let (mic_tx, mic_rx) = mpsc::unbounded_channel();
+
+    let conn_bi = conn.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, mut r)) = conn_bi.accept_bi().await {
+            let in_tx = input_tx.clone();
+            tokio::spawn(async move {
+                let mut len_b = [0u8; 4];
+                r.read_exact(&mut len_b).await.unwrap();
+                let mut h_buf = vec![0u8; u32::from_be_bytes(len_b) as usize];
+                r.read_exact(&mut h_buf).await.unwrap();
+                let req: StreamRequest = bincode::deserialize(&h_buf).unwrap();
+
+                match req {
+                    StreamRequest::SocksConnect { host, port } => {
+                        if let Ok(mut tcp) = TcpStream::connect(format!("{}:{}", host, port)).await
+                        {
+                            let _ = s.write_all(&[0x00]).await;
+                            let mut q = tokio::io::join(r, s);
+                            let _ = tokio::io::copy_bidirectional(&mut q, &mut tcp).await;
+                        }
+                    }
+                    StreamRequest::FileSystem => {
+                        let mut dav_tcp = TcpStream::connect(dav_addr).await.unwrap();
+                        let mut q = tokio::io::join(r, s);
+                        let _ = tokio::io::copy_bidirectional(&mut q, &mut dav_tcp).await;
+                    }
+                    StreamRequest::RemoteDesktop => {
+                        let fake_frame = VideoFrame {
+                            width: 800,
+                            height: 600,
+                            jpeg_data: vec![0xFF, 0xD8, 0xFF, 0xD9],
+                        };
+                        let enc = bincode::serialize(&fake_frame).unwrap();
+                        let _ = s.write_all(&(enc.len() as u32).to_be_bytes()).await;
+                        let _ = s.write_all(&enc).await;
+
+                        loop {
+                            let mut l = [0u8; 4];
+                            if r.read_exact(&mut l).await.is_err() {
+                                break;
+                            }
+                            let mut b = vec![0u8; u32::from_be_bytes(l) as usize];
+                            if r.read_exact(&mut b).await.is_err() {
+                                break;
+                            }
+                            if let Ok(ev) = bincode::deserialize::<InputEvent>(&b) {
+                                let _ = in_tx.send(ev);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            });
+        }
+    });
+
+    let conn_uni = conn.clone();
+    tokio::spawn(async move {
+        while let Ok(mut r) = conn_uni.accept_uni().await {
+            let c_tx = cam_tx.clone();
+            let m_tx = mic_tx.clone();
+            tokio::spawn(async move {
+                let mut len_b = [0u8; 4];
+                r.read_exact(&mut len_b).await.unwrap();
+                let mut h_buf = vec![0u8; u32::from_be_bytes(len_b) as usize];
+                r.read_exact(&mut h_buf).await.unwrap();
+                let req: StreamRequest = bincode::deserialize(&h_buf).unwrap();
+
+                let mut pkt_len = [0u8; 4];
+                r.read_exact(&mut pkt_len).await.unwrap();
+                let mut pkt_buf = vec![0u8; u32::from_be_bytes(pkt_len) as usize];
+                r.read_exact(&mut pkt_buf).await.unwrap();
+
+                match req {
+                    StreamRequest::VirtualCamera => {
+                        let pkt: CameraPacket = bincode::deserialize(&pkt_buf).unwrap();
+                        let _ = c_tx.send(pkt);
+                    }
+                    StreamRequest::VirtualMicrophone => {
+                        let pkt: AudioPacket = bincode::deserialize(&pkt_buf).unwrap();
+                        let _ = m_tx.send(pkt);
+                    }
+                    _ => {}
+                }
+            });
+        }
+    });
+
+    Ok((client_id, input_rx, cam_rx, mic_rx))
+}
+
+#[tokio::test]
+async fn test_e2e_full_platform_workflow() -> Result<()> {
+    let (server_addr, registry) = spawn_test_server().await?;
+
+    let temp_dir_1 = TempDir::new()?;
+    let temp_dir_2 = TempDir::new()?;
+    std::fs::write(
+        temp_dir_1.path().join("proyecto.rs"),
+        "fn main() { println!(\"Hola\"); }",
+    )?;
+
+    let (client1_id, mut input_rx, mut cam_rx, mut mic_rx) =
+        spawn_test_client(server_addr, "macbook-pro", temp_dir_1.path()).await?;
+    let (client2_id, _, _, _) =
+        spawn_test_client(server_addr, "mac-mini", temp_dir_2.path()).await?;
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(registry.len(), 2);
+    assert!(registry.contains_key(&client1_id));
+    assert!(registry.contains_key(&client2_id));
+
+    let session1 = registry.get(&client1_id).unwrap();
+    let socks_addr = session1.socks_addr;
+    let webdav_addr = session1.webdav_addr;
+    let conn1 = session1.conn.clone();
+    drop(session1);
+
+    // 1. Test SOCKS5
+    let intranet_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let intranet_port = intranet_listener.local_addr()?.port();
+    tokio::spawn(async move {
+        if let Ok((mut s, _)) = intranet_listener.accept().await {
+            let mut buf = [0u8; 64];
+            let n = s.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"PING_INTRANET");
+            let _ = s.write_all(b"PONG_DESDE_VPN_CLIENTE").await;
+        }
+    });
+
+    let mut proxy_client = TcpStream::connect(socks_addr).await?;
+    proxy_client.write_all(&[0x05, 0x01, 0x00]).await?;
+    let mut auth_resp = [0u8; 2];
+    proxy_client.read_exact(&mut auth_resp).await?;
+    assert_eq!(auth_resp, [0x05, 0x00]);
+
+    let mut req = vec![0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1];
+    req.extend_from_slice(&intranet_port.to_be_bytes());
+    proxy_client.write_all(&req).await?;
+
+    let mut conn_resp = [0u8; 10];
+    proxy_client.read_exact(&mut conn_resp).await?;
+    assert_eq!(conn_resp[1], 0x00);
+
+    proxy_client.write_all(b"PING_INTRANET").await?;
+    let mut reply = vec![0u8; 22];
+    proxy_client.read_exact(&mut reply).await?;
+    assert_eq!(&reply, b"PONG_DESDE_VPN_CLIENTE");
+
+    // 2. Test WebDAV
+    let mut dav_tcp = TcpStream::connect(webdav_addr).await?;
+    let http_get = format!(
+        "GET /proyecto.rs HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+        webdav_addr
+    );
+    dav_tcp.write_all(http_get.as_bytes()).await?;
+    let mut http_resp = String::new();
+    dav_tcp.read_to_string(&mut http_resp).await?;
+    assert!(http_resp.contains("200 OK") && http_resp.contains("fn main()"));
+
+    // 3. Test Escritorio Remoto + Teclas Especiales
+    let (mut rdp_send, mut rdp_recv) = conn1.open_bi().await?;
+    let hdr = bincode::serialize(&StreamRequest::RemoteDesktop)?;
+    rdp_send
+        .write_all(&(hdr.len() as u32).to_be_bytes())
+        .await?;
+    rdp_send.write_all(&hdr).await?;
+
+    let mut f_len = [0u8; 4];
+    rdp_recv.read_exact(&mut f_len).await?;
+    let mut f_buf = vec![0u8; u32::from_be_bytes(f_len) as usize];
+    rdp_recv.read_exact(&mut f_buf).await?;
+    let frame: VideoFrame = bincode::deserialize(&f_buf)?;
+    assert_eq!((frame.width, frame.height), (800, 600));
+
+    let events_to_send = vec![
+        InputEvent::MouseDown {
+            button: MouseBtn::Left,
+        },
+        InputEvent::SpecialKeyPress {
+            key: SpecialKey::Backspace,
+        },
+        InputEvent::SpecialKeyPress {
+            key: SpecialKey::Return,
+        },
+        InputEvent::SpecialKeyPress {
+            key: SpecialKey::Up,
+        },
+    ];
+    for ev in events_to_send {
+        let enc = bincode::serialize(&ev)?;
+        rdp_send
+            .write_all(&(enc.len() as u32).to_be_bytes())
+            .await?;
+        rdp_send.write_all(&enc).await?;
+    }
+
+    assert!(matches!(
+        input_rx.recv().await,
+        Some(InputEvent::MouseDown { .. })
+    ));
+    assert!(matches!(
+        input_rx.recv().await,
+        Some(InputEvent::SpecialKeyPress {
+            key: SpecialKey::Backspace
+        })
+    ));
+    assert!(matches!(
+        input_rx.recv().await,
+        Some(InputEvent::SpecialKeyPress {
+            key: SpecialKey::Return
+        })
+    ));
+    assert!(matches!(
+        input_rx.recv().await,
+        Some(InputEvent::SpecialKeyPress {
+            key: SpecialKey::Up
+        })
+    ));
+
+    // 4. Test Cámara y Micrófono
+    let mut cam_send = conn1.open_uni().await?;
+    let cam_hdr = bincode::serialize(&StreamRequest::VirtualCamera)?;
+    cam_send
+        .write_all(&(cam_hdr.len() as u32).to_be_bytes())
+        .await?;
+    cam_send.write_all(&cam_hdr).await?;
+
+    let cam_pkt = bincode::serialize(&CameraPacket {
+        width: 640,
+        height: 480,
+        rgb_data: vec![255; 640 * 480 * 3],
+    })?;
+    cam_send
+        .write_all(&(cam_pkt.len() as u32).to_be_bytes())
+        .await?;
+    cam_send.write_all(&cam_pkt).await?;
+
+    let received_cam = cam_rx.recv().await.unwrap();
+    assert_eq!(received_cam.width, 640);
+
+    let mut mic_send = conn1.open_uni().await?;
+    let mic_hdr = bincode::serialize(&StreamRequest::VirtualMicrophone)?;
+    mic_send
+        .write_all(&(mic_hdr.len() as u32).to_be_bytes())
+        .await?;
+    mic_send.write_all(&mic_hdr).await?;
+
+    let mic_pkt = bincode::serialize(&AudioPacket {
+        sample_rate: 48000,
+        samples: vec![0.25, -0.25, 0.5],
+    })?;
+    mic_send
+        .write_all(&(mic_pkt.len() as u32).to_be_bytes())
+        .await?;
+    mic_send.write_all(&mic_pkt).await?;
+
+    let received_mic = mic_rx.recv().await.unwrap();
+    assert_eq!(received_mic.samples, vec![0.25, -0.25, 0.5]);
+
+    Ok(())
+}
