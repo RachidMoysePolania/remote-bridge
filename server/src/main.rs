@@ -1,3 +1,5 @@
+#![windows_subsystem = "windows"]
+
 use anyhow::Result;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use dashmap::DashMap;
@@ -19,6 +21,7 @@ use protocol::{
 use quinn::{Connection, Endpoint, ServerConfig};
 use std::{
     net::SocketAddr,
+    process::Command,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -29,12 +32,19 @@ use tokio::{
 };
 use uuid::Uuid;
 
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
 #[derive(Clone)]
 pub struct ClientSession {
     pub info: ClientInfo,
     pub conn: Connection,
     pub socks_addr: SocketAddr,
     pub webdav_addr: SocketAddr,
+    pub mounted_target: Option<String>,
     pub rtt_ms: u128,
     pub cam_active: bool,
     pub mic_active: bool,
@@ -61,6 +71,123 @@ fn system_font_name() -> &'static str {
         "Helvetica Neue"
     } else {
         "Sans"
+    }
+}
+
+/// Monta la URL WebDAV como unidad de red según el sistema operativo del servidor
+fn mount_webdav_os(url: &str, hostname: &str) -> Result<String> {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = hostname;
+        for letter in [
+            'Z', 'Y', 'X', 'W', 'V', 'U', 'T', 'S', 'R', 'Q', 'P', 'O', 'N', 'M',
+        ] {
+            let drive_root = format!("{}:\\", letter);
+            if !std::path::Path::new(&drive_root).exists() {
+                let drive = format!("{}:", letter);
+                let output = Command::new("net")
+                    .args(["use", &drive, url])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output()?;
+
+                if output.status.success() {
+                    return Ok(drive);
+                } else {
+                    let err_msg = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                    let out_msg = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                    let detail = if !err_msg.is_empty() {
+                        err_msg
+                    } else {
+                        out_msg
+                    };
+                    anyhow::bail!("No se pudo montar {}: {}", drive, detail);
+                }
+            }
+        }
+        anyhow::bail!("No hay letras de unidad disponibles entre M: y Z:");
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+        let safe_host: String = hostname
+            .chars()
+            .map(|c| {
+                if c.is_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let mount_dir = format!("{}/RemoteBridge/{}", home, safe_host);
+        std::fs::create_dir_all(&mount_dir)?;
+
+        let output = Command::new("mount_webdav")
+            .args([url, &mount_dir])
+            .output()?;
+
+        if output.status.success() {
+            return Ok(mount_dir);
+        } else {
+            let err_msg = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            anyhow::bail!("Error en mount_webdav: {}", err_msg);
+        }
+    }
+
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        let _ = hostname;
+        let dav_url = url.replacen("http://", "dav://", 1);
+        let output = Command::new("gio").args(["mount", &dav_url]).output()?;
+
+        if output.status.success() {
+            return Ok(dav_url);
+        } else {
+            let err_msg = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            anyhow::bail!("Error en gio mount: {}", err_msg);
+        }
+    }
+}
+
+/// Desmonta la unidad de red previamente conectada
+fn unmount_webdav_os(target: &str) -> Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        let output = Command::new("net")
+            .args(["use", target, "/delete", "/y"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()?;
+
+        if output.status.success() {
+            return Ok(());
+        } else {
+            let err_msg = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            anyhow::bail!("Error al desmontar {}: {}", target, err_msg);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let output = Command::new("umount").arg(target).output()?;
+        let _ = std::fs::remove_dir(target);
+        if output.status.success() {
+            return Ok(());
+        } else {
+            let err_msg = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            anyhow::bail!("Error al desmontar {}: {}", target, err_msg);
+        }
+    }
+
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        let output = Command::new("gio").args(["mount", "-u", target]).output()?;
+        if output.status.success() {
+            return Ok(());
+        } else {
+            let err_msg = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            anyhow::bail!("Error al desmontar {}: {}", target, err_msg);
+        }
     }
 }
 
@@ -131,7 +258,6 @@ impl RemoteDesktopWindow {
                                 &frame.jpeg_data,
                                 image::ImageFormat::Jpeg,
                             ) {
-                                // Calcular tamaño objetivo en píxeles físicos reales del servidor
                                 let (target_w, target_h) = {
                                     let b = vp_for_rx.lock().map(|g| *g).unwrap_or_default();
                                     let sf = sf_for_rx.lock().map(|g| *g).unwrap_or(1.0);
@@ -157,7 +283,6 @@ impl RemoteDesktopWindow {
                                     }
                                 };
 
-                                // Reescalado bicúbico (CatmullRom) para máxima nitidez de texto
                                 let processed =
                                     if target_w != frame.width || target_h != frame.height {
                                         dyn_img.resize_exact(
@@ -203,7 +328,6 @@ impl RemoteDesktopWindow {
             }
         });
 
-        // Refresco de video a ~30 FPS
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
                 .timer(Duration::from_millis(33))
@@ -299,7 +423,6 @@ impl Render for RemoteDesktopWindow {
             .text_color(rgb(0xffffff))
             .flex()
             .flex_col()
-            // Barra superior de controles del escritorio remoto
             .child(
                 div()
                     .w_full()
@@ -339,7 +462,6 @@ impl Render for RemoteDesktopWindow {
                                     .child(resolution_label),
                             ),
                     )
-                    // Botones de ajuste de pantalla y combinaciones de teclas
                     .child(
                         div()
                             .flex()
@@ -429,7 +551,6 @@ impl Render for RemoteDesktopWindow {
                             )),
                     ),
             )
-            // Área de video a pantalla completa dentro de la ventana
             .child(
                 div()
                     .id("rdp-window-canvas")
@@ -583,7 +704,6 @@ impl Render for RemoteDesktopWindow {
                             .child("Esperando transmisión de pantalla del cliente..."),
                     }),
             )
-            // Barra de estado inferior de la ventana remota
             .child(
                 div()
                     .w_full()
@@ -607,6 +727,7 @@ struct DashboardView {
     tokio_handle: tokio::runtime::Handle,
     copied_tag: Option<&'static str>,
     status_banner: SharedString,
+    async_status: Arc<Mutex<Option<String>>>,
 }
 
 impl DashboardView {
@@ -616,11 +737,19 @@ impl DashboardView {
         tokio_handle: tokio::runtime::Handle,
         cx: &mut Context<Self>,
     ) -> Self {
+        let async_status: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let status_reader = async_status.clone();
+
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
-                .timer(Duration::from_millis(500))
+                .timer(Duration::from_millis(400))
                 .await;
-            let _ = this.update(cx, |_, cx| {
+            let _ = this.update(cx, |view, cx| {
+                if let Ok(mut guard) = status_reader.lock() {
+                    if let Some(msg) = guard.take() {
+                        view.status_banner = msg.into();
+                    }
+                }
                 cx.notify();
             });
         })
@@ -633,10 +762,88 @@ impl DashboardView {
             tokio_handle,
             copied_tag: None,
             status_banner: "Servidor QUIC activo en 0.0.0.0:4433".into(),
+            async_status,
         }
     }
 
-    /// Abre una ventana independiente de GPUI para controlar el escritorio del cliente
+    fn toggle_mount_webdav(&mut self, client_id: Uuid, cx: &mut Context<Self>) {
+        let session_opt = self.registry.get(&client_id).map(|e| e.value().clone());
+        let Some(session) = session_opt else {
+            return;
+        };
+
+        let reg = self.registry.clone();
+        let status_out = self.async_status.clone();
+
+        if let Some(existing_target) = session.mounted_target {
+            self.status_banner = format!("Desmontando {}...", existing_target).into();
+            cx.notify();
+
+            self.tokio_handle.spawn(async move {
+                let target_clone = existing_target.clone();
+                let res =
+                    tokio::task::spawn_blocking(move || unmount_webdav_os(&target_clone)).await;
+
+                match res {
+                    Ok(Ok(())) => {
+                        if let Some(mut entry) = reg.get_mut(&client_id) {
+                            entry.mounted_target = None;
+                        }
+                        if let Ok(mut st) = status_out.lock() {
+                            *st = Some(format!("Unidad desmontada: {}", existing_target));
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        if let Ok(mut st) = status_out.lock() {
+                            *st = Some(format!("Error al desmontar: {}", e));
+                        }
+                    }
+                    Err(e) => {
+                        if let Ok(mut st) = status_out.lock() {
+                            *st = Some(format!("Error interno al desmontar: {}", e));
+                        }
+                    }
+                }
+            });
+        } else {
+            let url = format!("http://{}", session.webdav_addr);
+            let hostname = session.info.hostname.clone();
+            self.status_banner = format!("Montando unidad remota ({})...", url).into();
+            cx.notify();
+
+            self.tokio_handle.spawn(async move {
+                let url_clone = url.clone();
+                let res =
+                    tokio::task::spawn_blocking(move || mount_webdav_os(&url_clone, &hostname))
+                        .await;
+
+                match res {
+                    Ok(Ok(mounted_path)) => {
+                        if let Some(mut entry) = reg.get_mut(&client_id) {
+                            entry.mounted_target = Some(mounted_path.clone());
+                        }
+                        if let Ok(mut st) = status_out.lock() {
+                            *st = Some(format!(
+                                "Unidad montada en {} ({}) — lista para abrir en tu IDE",
+                                mounted_path, url
+                            ));
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        if let Ok(mut st) = status_out.lock() {
+                            *st = Some(format!("{}", e));
+                        }
+                    }
+                    Err(e) => {
+                        if let Ok(mut st) = status_out.lock() {
+                            *st = Some(format!("Error interno al montar: {}", e));
+                        }
+                    }
+                }
+            });
+        }
+    }
+
     fn open_rdp_window(&mut self, client_id: Uuid, cx: &mut Context<Self>) {
         if let Some(session) = self.registry.get(&client_id) {
             let info = session.info.clone();
@@ -803,7 +1010,7 @@ impl DashboardView {
                             .gap_1p5()
                             .pt_1()
                             .child(self.mini_badge("SOCKS5", true))
-                            .child(self.mini_badge("WebDAV", true))
+                            .child(self.mini_badge("WebDAV", client.mounted_target.is_some()))
                             .child(self.mini_badge("CAM", client.cam_active))
                             .child(self.mini_badge("MIC", client.mic_active)),
                     )
@@ -864,16 +1071,15 @@ impl DashboardView {
                         div()
                             .flex()
                             .gap_4()
-                            .child(self.copyable_card(
-                                "socks",
+                            .child(self.socks_card(
                                 "Proxy SOCKS5 (VPN / Zscaler)",
                                 format!("socks5h://{}", client.socks_addr),
                                 cx,
                             ))
-                            .child(self.copyable_card(
-                                "webdav",
-                                "Unidad de Archivos (IDE)",
+                            .child(self.webdav_card(
+                                id,
                                 format!("http://{}", client.webdav_addr),
+                                client.mounted_target.clone(),
                                 cx,
                             )),
                     )
@@ -978,14 +1184,8 @@ impl DashboardView {
             )
     }
 
-    fn copyable_card(
-        &self,
-        tag: &'static str,
-        title: &str,
-        value: String,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let is_copied = self.copied_tag == Some(tag);
+    fn socks_card(&self, title: &str, value: String, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_copied = self.copied_tag == Some("socks");
         let btn_label = if is_copied { "¡Copiado!" } else { "Copiar" };
         let btn_bg = if is_copied {
             rgb(0x16a34a)
@@ -1029,7 +1229,7 @@ impl DashboardView {
                     )
                     .child(
                         div()
-                            .id(SharedString::from(format!("copy-{}", tag)))
+                            .id("copy-socks")
                             .px_2p5()
                             .py_1()
                             .rounded_md()
@@ -1040,9 +1240,133 @@ impl DashboardView {
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(rgb(0xffffff))
                             .on_click(cx.listener(move |view, _, _, cx| {
-                                view.copy_text(tag, val_for_click.clone(), cx);
+                                view.copy_text("socks", val_for_click.clone(), cx);
                             }))
                             .child(btn_label),
+                    ),
+            )
+    }
+
+    fn webdav_card(
+        &self,
+        client_id: Uuid,
+        value: String,
+        mounted_target: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let is_copied = self.copied_tag == Some("webdav");
+        let copy_label = if is_copied { "¡Copiado!" } else { "Copiar" };
+        let copy_bg = if is_copied {
+            rgb(0x16a34a)
+        } else {
+            rgb(0x27272a)
+        };
+
+        let is_mounted = mounted_target.is_some();
+        let mount_label: SharedString = match &mounted_target {
+            Some(target) => format!("Desmontar ({})", target).into(),
+            None => "Montar".into(),
+        };
+        let mount_bg = if is_mounted {
+            rgb(0xdc2626)
+        } else {
+            rgb(0x16a34a)
+        };
+
+        let val_for_copy = value.clone();
+
+        div()
+            .flex_1()
+            .p_3()
+            .rounded_lg()
+            .bg(rgb(0x18181b))
+            .border_1()
+            .border_color(rgb(0x27272a))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xa1a1aa))
+                            .child("Unidad de Archivos (IDE)"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(if is_mounted {
+                                rgb(0x34d399)
+                            } else {
+                                rgb(0x71717a)
+                            })
+                            .child(match &mounted_target {
+                                Some(t) => format!("Activa en {}", t),
+                                None => "Sin montar".to_string(),
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .p_2()
+                    .rounded_md()
+                    .bg(rgb(0x09090b))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(0x38bdf8))
+                            .child(value),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .id("mount-webdav")
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(mount_bg)
+                                    .hover(|s| s.bg(rgb(0x3f3f46)))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xffffff))
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        view.toggle_mount_webdav(client_id, cx);
+                                    }))
+                                    .child(mount_label),
+                            )
+                            .child(
+                                div()
+                                    .id("copy-webdav")
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(copy_bg)
+                                    .hover(|s| s.bg(rgb(0x3f3f46)))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xffffff))
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        view.copy_text("webdav", val_for_copy.clone(), cx);
+                                    }))
+                                    .child(copy_label),
+                            ),
                     ),
             )
     }
@@ -1180,6 +1504,7 @@ async fn handle_client_session(conn: Connection, registry: ClientRegistry) -> Re
             conn: conn.clone(),
             socks_addr,
             webdav_addr,
+            mounted_target: None,
             rtt_ms: conn.rtt().as_millis(),
             cam_active: false,
             mic_active: false,
@@ -1231,7 +1556,15 @@ async fn handle_client_session(conn: Connection, registry: ClientRegistry) -> Re
     rtt_task.abort();
     socks_task.abort();
     dav_task.abort();
-    registry.remove(&client_id);
+
+    if let Some((_, session)) = registry.remove(&client_id) {
+        if let Some(target) = session.mounted_target {
+            tokio::task::spawn_blocking(move || {
+                let _ = unmount_webdav_os(&target);
+            });
+        }
+    }
+
     Ok(())
 }
 
