@@ -71,13 +71,30 @@ pub enum RemoteShortcut {
 
 #[derive(Serialize, Deserialize, Debug)]
 pub enum InputEvent {
-    MouseMove { x_norm: f32, y_norm: f32 },
-    MouseDown { button: MouseBtn },
-    MouseUp { button: MouseBtn },
-    KeyPress { key_char: char },
-    SpecialKeyPress { key: SpecialKey },
+    MouseMove {
+        x_norm: f32,
+        y_norm: f32,
+    },
+    MouseDown {
+        button: MouseBtn,
+    },
+    MouseUp {
+        button: MouseBtn,
+    },
+    MouseScroll {
+        delta_x: f32,
+        delta_y: f32,
+    },
+    KeyPress {
+        key_char: char,
+    },
+    SpecialKeyPress {
+        key: SpecialKey,
+    },
     Shortcut(RemoteShortcut),
-    PasteText { text: String },
+    PasteText {
+        text: String,
+    },
     KeyCombo {
         ctrl: bool,
         alt: bool,

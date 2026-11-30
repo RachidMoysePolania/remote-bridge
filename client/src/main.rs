@@ -1,7 +1,7 @@
 use anyhow::Result;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use dav_server::{fakels::FakeLs, localfs::LocalFs, DavHandler};
-use enigo::{Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
+use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use http_body_util::BodyExt;
 use hyper::{
     body::{Body, Bytes, Frame as HyperFrame, Incoming},
@@ -209,6 +209,8 @@ async fn handle_remote_desktop(mut send: SendStream, mut recv: RecvStream) -> Re
     let input_task = tokio::task::spawn_blocking(move || -> Result<()> {
         let mut enigo = Enigo::new(&Settings::default())?;
         let rt = tokio::runtime::Handle::current();
+        let mut scroll_acc_x: f32 = 0.0;
+        let mut scroll_acc_y: f32 = 0.0;
 
         loop {
             let mut len_buf = [0u8; 4];
@@ -235,6 +237,22 @@ async fn handle_remote_desktop(mut send: SendStream, mut recv: RecvStream) -> Re
                     }
                     InputEvent::MouseUp { button } => {
                         let _ = enigo.button(map_mouse_btn(button), Direction::Release);
+                    }
+                    InputEvent::MouseScroll { delta_x, delta_y } => {
+                        scroll_acc_x += delta_x;
+                        scroll_acc_y += delta_y;
+
+                        let steps_x = scroll_acc_x.trunc() as i32;
+                        if steps_x != 0 {
+                            scroll_acc_x -= steps_x as f32;
+                            let _ = enigo.scroll(-steps_x, Axis::Horizontal);
+                        }
+
+                        let steps_y = scroll_acc_y.trunc() as i32;
+                        if steps_y != 0 {
+                            scroll_acc_y -= steps_y as f32;
+                            let _ = enigo.scroll(-steps_y, Axis::Vertical);
+                        }
                     }
                     InputEvent::KeyPress { key_char } => {
                         let _ = enigo.text(&key_char.to_string());

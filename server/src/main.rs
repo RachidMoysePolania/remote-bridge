@@ -6,7 +6,8 @@ use dashmap::DashMap;
 use gpui::{
     canvas, div, img, prelude::*, px, rgb, size, AnyElement, App, Bounds, ClipboardItem, Context,
     FocusHandle, Focusable, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Render, RenderImage, SharedString, Window, WindowBounds, WindowOptions,
+    MouseUpEvent, Pixels, Render, RenderImage, ScrollDelta, ScrollWheelEvent, SharedString, Window,
+    WindowBounds, WindowOptions,
 };
 use image::{Frame, RgbaImage};
 use nokhwa::{
@@ -191,7 +192,7 @@ fn unmount_webdav_os(target: &str) -> Result<()> {
     }
 }
 
-/// Ventana dedicada para cada sesión de Escritorio Remoto (decodificación sin bloqueo + renderizado GPU)
+/// Ventana dedicada para cada sesión de Escritorio Remoto
 struct RemoteDesktopWindow {
     hostname: String,
     os: String,
@@ -236,7 +237,6 @@ impl RemoteDesktopWindow {
                     return;
                 }
 
-                // Canal de 1 solo espacio: siempre conserva el fotograma más reciente y descarta atrasados
                 let (raw_tx, mut raw_rx) = tokio::sync::watch::channel::<Option<Vec<u8>>>(None);
 
                 let rx_task = tokio::spawn(async move {
@@ -263,7 +263,6 @@ impl RemoteDesktopWindow {
                             continue;
                         };
 
-                        // Decodificar JPEG en pool bloqueante para no frenar el runtime de red QUIC
                         let decoded =
                             tokio::task::spawn_blocking(move || -> Option<FramePacket> {
                                 let frame = bincode::deserialize::<VideoFrame>(&buf).ok()?;
@@ -334,7 +333,7 @@ impl RemoteDesktopWindow {
             viewport_bounds,
             fill_screen,
             last_mouse_send: Instant::now(),
-            feedback_text: "Listo • Aceleración por GPU y flujo de baja latencia activos".into(),
+            feedback_text: "Listo • Aceleración por GPU y scroll remoto activos".into(),
             focus_handle,
         }
     }
@@ -542,7 +541,6 @@ impl Render for RemoteDesktopWindow {
                     .overflow_hidden()
                     .relative()
                     .on_mouse_move(cx.listener(|view, ev: &MouseMoveEvent, _, _| {
-                        // Limitar eventos MouseMove a ~60Hz para no saturar la cola de entrada
                         if view.last_mouse_send.elapsed() < Duration::from_millis(16) {
                             return;
                         }
@@ -585,6 +583,22 @@ impl Render for RemoteDesktopWindow {
                                 let _ =
                                     view.input_tx.send(InputEvent::MouseMove { x_norm, y_norm });
                             }
+                        }
+                    }))
+                    .on_scroll_wheel(cx.listener(|view, ev: &ScrollWheelEvent, _, _| {
+                        let (delta_x, delta_y) = match ev.delta {
+                            ScrollDelta::Lines(pt) => (pt.x, pt.y),
+                            ScrollDelta::Pixels(pt) => {
+                                let px_x: f32 = pt.x.into();
+                                let px_y: f32 = pt.y.into();
+                                (px_x / 24.0, px_y / 24.0)
+                            }
+                        };
+
+                        if delta_x.abs() > f32::EPSILON || delta_y.abs() > f32::EPSILON {
+                            let _ = view
+                                .input_tx
+                                .send(InputEvent::MouseScroll { delta_x, delta_y });
                         }
                     }))
                     .on_mouse_down(
