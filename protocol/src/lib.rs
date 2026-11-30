@@ -1,7 +1,6 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-/// Certificado público del servidor embebido en tiempo de compilación
 pub const SERVER_CERT_DER: &[u8] = include_bytes!("../certs/cert.der");
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -58,6 +57,18 @@ pub enum SpecialKey {
     PageDown,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, Copy)]
+pub enum RemoteShortcut {
+    Copy,
+    Paste,
+    Cut,
+    SelectAll,
+    Undo,
+    SwitchApp,
+    SpotlightOrStart,
+    CloseWindow,
+}
+
 #[derive(Serialize, Deserialize, Debug)]
 pub enum InputEvent {
     MouseMove { x_norm: f32, y_norm: f32 },
@@ -65,6 +76,15 @@ pub enum InputEvent {
     MouseUp { button: MouseBtn },
     KeyPress { key_char: char },
     SpecialKeyPress { key: SpecialKey },
+    Shortcut(RemoteShortcut),
+    PasteText { text: String },
+    KeyCombo {
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+        meta: bool,
+        key_char: char,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug)]

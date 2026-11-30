@@ -9,15 +9,18 @@ use hyper_util::{
 };
 use image::codecs::jpeg::JpegEncoder;
 use protocol::{
-    AudioPacket, CameraPacket, ClientInfo, ControlMessage, InputEvent, MouseBtn, SpecialKey,
-    StreamRequest, VideoFrame,
+    AudioPacket, CameraPacket, ClientInfo, ControlMessage, InputEvent, MouseBtn, RemoteShortcut,
+    SpecialKey, StreamRequest, VideoFrame,
 };
 use quinn::{ClientConfig, Endpoint, RecvStream, SendStream};
 use std::{
     collections::VecDeque,
     convert::Infallible,
     net::SocketAddr,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicI32, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 use tokio::net::{TcpListener, TcpStream};
@@ -30,7 +33,15 @@ async fn main() -> Result<()> {
         .install_default()
         .unwrap();
 
-    // Uso: ./client <IP_SERVIDOR:PUERTO> (por defecto 127.0.0.1:4433)
+    // Evitar suspensión del sistema e inactividad de red mientras el agente esté corriendo
+    let _system_awake = keepawake::Builder::default()
+        .idle(true)
+        .sleep(true)
+        .reason("Remote Bridge Client Active")
+        .app_name("RemoteBridgeClient")
+        .create()
+        .ok();
+
     let server_addr_str = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "127.0.0.1:4433".to_string());
@@ -140,16 +151,22 @@ async fn handle_server_stream(
 
 async fn handle_remote_desktop(mut send: SendStream, mut recv: RecvStream) -> Result<()> {
     println!("🖥️ Escritorio remoto iniciado");
-    let monitors = Monitor::all()?;
-    let primary = monitors
-        .into_iter()
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("No se encontró monitor"))?;
-    let screen_w = primary.width()? as i32;
-    let screen_h = primary.height()? as i32;
-    // Liberar Monitor antes de cruzar puntos .await para garantizar Send en Windows
-    drop(primary);
 
+    // Mantener activo el subsistema gráfico/pantalla durante la sesión remota
+    let _display_awake = keepawake::Builder::default()
+        .display(true)
+        .idle(true)
+        .sleep(true)
+        .reason("Remote Desktop Stream Active")
+        .app_name("RemoteBridgeClient")
+        .create()
+        .ok();
+
+    let screen_w = Arc::new(AtomicI32::new(1920));
+    let screen_h = Arc::new(AtomicI32::new(1080));
+
+    let in_w = screen_w.clone();
+    let in_h = screen_h.clone();
     let input_task = tokio::task::spawn_blocking(move || -> Result<()> {
         let mut enigo = Enigo::new(&Settings::default())?;
         let rt = tokio::runtime::Handle::current();
@@ -168,8 +185,10 @@ async fn handle_remote_desktop(mut send: SendStream, mut recv: RecvStream) -> Re
             if let Ok(event) = bincode::deserialize::<InputEvent>(&buf) {
                 match event {
                     InputEvent::MouseMove { x_norm, y_norm } => {
-                        let x = (x_norm * screen_w as f32) as i32;
-                        let y = (y_norm * screen_h as f32) as i32;
+                        let w = in_w.load(Ordering::Relaxed);
+                        let h = in_h.load(Ordering::Relaxed);
+                        let x = (x_norm * w as f32) as i32;
+                        let y = (y_norm * h as f32) as i32;
                         let _ = enigo.move_mouse(x, y, Coordinate::Abs);
                     }
                     InputEvent::MouseDown { button } => {
@@ -184,49 +203,119 @@ async fn handle_remote_desktop(mut send: SendStream, mut recv: RecvStream) -> Re
                     InputEvent::SpecialKeyPress { key } => {
                         let _ = enigo.key(map_enigo_special_key(key), Direction::Click);
                     }
+                    InputEvent::PasteText { text } => {
+                        let _ = enigo.text(&text);
+                    }
+                    InputEvent::Shortcut(sc) => {
+                        execute_os_shortcut(&mut enigo, sc);
+                    }
+                    InputEvent::KeyCombo {
+                        ctrl,
+                        alt,
+                        shift,
+                        meta,
+                        key_char,
+                    } => {
+                        if ctrl {
+                            let _ = enigo.key(Key::Control, Direction::Press);
+                        }
+                        if alt {
+                            let _ = enigo.key(Key::Alt, Direction::Press);
+                        }
+                        if shift {
+                            let _ = enigo.key(Key::Shift, Direction::Press);
+                        }
+                        if meta {
+                            let _ = enigo.key(Key::Meta, Direction::Press);
+                        }
+
+                        let _ = enigo.key(Key::Unicode(key_char), Direction::Click);
+
+                        if meta {
+                            let _ = enigo.key(Key::Meta, Direction::Release);
+                        }
+                        if shift {
+                            let _ = enigo.key(Key::Shift, Direction::Release);
+                        }
+                        if alt {
+                            let _ = enigo.key(Key::Alt, Direction::Release);
+                        }
+                        if ctrl {
+                            let _ = enigo.key(Key::Control, Direction::Release);
+                        }
+                    }
                 }
             }
         }
         Ok(())
     });
 
+    let cap_w = screen_w.clone();
+    let cap_h = screen_h.clone();
     let capture_task = tokio::task::spawn_blocking(move || -> Result<()> {
         let rt = tokio::runtime::Handle::current();
-        let monitors = Monitor::all()?;
-        let monitor = monitors
-            .into_iter()
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("No se encontró monitor"))?;
+        let mut active_monitor: Option<Monitor> = None;
 
         loop {
             let start = std::time::Instant::now();
-            if let Ok(rgba_img) = monitor.capture_image() {
-                let width = rgba_img.width();
-                let height = rgba_img.height();
 
-                let mut jpeg_data = Vec::new();
-                let mut encoder = JpegEncoder::new_with_quality(&mut jpeg_data, 60);
-                let rgb_img = image::DynamicImage::ImageRgba8(rgba_img).to_rgb8();
-                encoder.encode(&rgb_img, width, height, image::ExtendedColorType::Rgb8)?;
-
-                let frame = VideoFrame {
-                    width,
-                    height,
-                    jpeg_data,
-                };
-                let encoded = bincode::serialize(&frame)?;
-                let len = (encoded.len() as u32).to_be_bytes();
-
-                if rt.block_on(send.write_all(&len)).is_err()
-                    || rt.block_on(send.write_all(&encoded)).is_err()
-                {
-                    break;
+            // Si no hay monitor activo (o se desconectó al cerrar la tapa), buscar uno nuevo
+            if active_monitor.is_none() {
+                if let Ok(monitors) = Monitor::all() {
+                    if let Some(m) = monitors.into_iter().next() {
+                        if let (Ok(w), Ok(h)) = (m.width(), m.height()) {
+                            cap_w.store(w as i32, Ordering::Relaxed);
+                            cap_h.store(h as i32, Ordering::Relaxed);
+                            println!("🖥️ Monitor activo detectado: {}x{}", w, h);
+                        }
+                        active_monitor = Some(m);
+                    }
                 }
             }
 
+            if let Some(ref monitor) = active_monitor {
+                match monitor.capture_image() {
+                    Ok(rgba_img) => {
+                        let width = rgba_img.width();
+                        let height = rgba_img.height();
+                        cap_w.store(width as i32, Ordering::Relaxed);
+                        cap_h.store(height as i32, Ordering::Relaxed);
+
+                        let mut jpeg_data = Vec::new();
+                        let mut encoder = JpegEncoder::new_with_quality(&mut jpeg_data, 65);
+                        let rgb_img = image::DynamicImage::ImageRgba8(rgba_img).to_rgb8();
+                        encoder.encode(&rgb_img, width, height, image::ExtendedColorType::Rgb8)?;
+
+                        let frame = VideoFrame {
+                            width,
+                            height,
+                            jpeg_data,
+                        };
+                        let encoded = bincode::serialize(&frame)?;
+                        let len = (encoded.len() as u32).to_be_bytes();
+
+                        if rt.block_on(send.write_all(&len)).is_err()
+                            || rt.block_on(send.write_all(&encoded)).is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        // El monitor se desconectó (ej. cierre de tapa); forzar re-detección
+                        active_monitor = None;
+                        std::thread::sleep(Duration::from_millis(250));
+                        continue;
+                    }
+                }
+            } else {
+                // Esperar a que aparezca una pantalla activa o virtual
+                std::thread::sleep(Duration::from_millis(300));
+                continue;
+            }
+
             let elapsed = start.elapsed();
-            if elapsed < Duration::from_millis(66) {
-                std::thread::sleep(Duration::from_millis(66) - elapsed);
+            if elapsed < Duration::from_millis(50) {
+                std::thread::sleep(Duration::from_millis(50) - elapsed);
             }
         }
         Ok(())
@@ -235,6 +324,28 @@ async fn handle_remote_desktop(mut send: SendStream, mut recv: RecvStream) -> Re
     let _ = tokio::join!(input_task, capture_task);
     println!("🖥️ Escritorio remoto finalizado");
     Ok(())
+}
+
+fn execute_os_shortcut(enigo: &mut Enigo, sc: RemoteShortcut) {
+    #[cfg(target_os = "macos")]
+    let primary_mod = Key::Meta;
+    #[cfg(not(target_os = "macos"))]
+    let primary_mod = Key::Control;
+
+    let target_key = match sc {
+        RemoteShortcut::Copy => Key::Unicode('c'),
+        RemoteShortcut::Paste => Key::Unicode('v'),
+        RemoteShortcut::Cut => Key::Unicode('x'),
+        RemoteShortcut::SelectAll => Key::Unicode('a'),
+        RemoteShortcut::Undo => Key::Unicode('z'),
+        RemoteShortcut::SwitchApp => Key::Tab,
+        RemoteShortcut::SpotlightOrStart => Key::Space,
+        RemoteShortcut::CloseWindow => Key::Unicode('w'),
+    };
+
+    let _ = enigo.key(primary_mod, Direction::Press);
+    let _ = enigo.key(target_key, Direction::Click);
+    let _ = enigo.key(primary_mod, Direction::Release);
 }
 
 async fn handle_uni_stream(mut recv: RecvStream) -> Result<()> {
