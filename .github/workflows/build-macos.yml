@@ -1,0 +1,16 @@
+name: Build macOS ARM Client
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - run: cargo build --release -p client --target aarch64-apple-darwin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: client-macos-arm64
+          path: target/aarch64-apple-darwin/release/client
