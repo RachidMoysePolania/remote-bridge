@@ -23,7 +23,7 @@ use std::{
     net::SocketAddr,
     process::Command,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -191,15 +191,15 @@ fn unmount_webdav_os(target: &str) -> Result<()> {
     }
 }
 
-/// Ventana dedicada para cada sesión de Escritorio Remoto con reescalado nítido
+/// Ventana dedicada para cada sesión de Escritorio Remoto (decodificación sin bloqueo + renderizado GPU)
 struct RemoteDesktopWindow {
     hostname: String,
     os: String,
     current_frame: Arc<Mutex<Option<FramePacket>>>,
     input_tx: UnboundedSender<InputEvent>,
     viewport_bounds: Arc<Mutex<Bounds<Pixels>>>,
-    scale_factor: Arc<Mutex<f32>>,
     fill_screen: Arc<Mutex<bool>>,
+    last_mouse_send: Instant,
     feedback_text: SharedString,
     focus_handle: FocusHandle,
 }
@@ -222,12 +222,7 @@ impl RemoteDesktopWindow {
         let frame_writer = frame_slot.clone();
 
         let viewport_bounds = Arc::new(Mutex::new(Bounds::default()));
-        let scale_factor = Arc::new(Mutex::new(window.scale_factor()));
         let fill_screen = Arc::new(Mutex::new(false));
-
-        let vp_for_rx = viewport_bounds.clone();
-        let sf_for_rx = scale_factor.clone();
-        let fill_for_rx = fill_screen.clone();
 
         let (input_tx, mut input_rx): (UnboundedSender<InputEvent>, UnboundedReceiver<InputEvent>) =
             tokio::sync::mpsc::unbounded_channel();
@@ -241,6 +236,9 @@ impl RemoteDesktopWindow {
                     return;
                 }
 
+                // Canal de 1 solo espacio: siempre conserva el fotograma más reciente y descarta atrasados
+                let (raw_tx, mut raw_rx) = tokio::sync::watch::channel::<Option<Vec<u8>>>(None);
+
                 let rx_task = tokio::spawn(async move {
                     loop {
                         let mut len_buf = [0u8; 4];
@@ -252,60 +250,47 @@ impl RemoteDesktopWindow {
                         if recv.read_exact(&mut buf).await.is_err() {
                             break;
                         }
+                        if raw_tx.send(Some(buf)).is_err() {
+                            break;
+                        }
+                    }
+                });
 
-                        if let Ok(frame) = bincode::deserialize::<VideoFrame>(&buf) {
-                            if let Ok(dyn_img) = image::load_from_memory_with_format(
-                                &frame.jpeg_data,
-                                image::ImageFormat::Jpeg,
-                            ) {
-                                let (target_w, target_h) = {
-                                    let b = vp_for_rx.lock().map(|g| *g).unwrap_or_default();
-                                    let sf = sf_for_rx.lock().map(|g| *g).unwrap_or(1.0);
-                                    let fill = fill_for_rx.lock().map(|g| *g).unwrap_or(false);
+                let decode_task = tokio::spawn(async move {
+                    while raw_rx.changed().await.is_ok() {
+                        let maybe_buf = raw_rx.borrow_and_update().clone();
+                        let Some(buf) = maybe_buf else {
+                            continue;
+                        };
 
-                                    let vp_w = f32::from(b.size.width) * sf;
-                                    let vp_h = f32::from(b.size.height) * sf;
+                        // Decodificar JPEG en pool bloqueante para no frenar el runtime de red QUIC
+                        let decoded =
+                            tokio::task::spawn_blocking(move || -> Option<FramePacket> {
+                                let frame = bincode::deserialize::<VideoFrame>(&buf).ok()?;
+                                let dyn_img = image::load_from_memory_with_format(
+                                    &frame.jpeg_data,
+                                    image::ImageFormat::Jpeg,
+                                )
+                                .ok()?;
 
-                                    if vp_w > 10.0 && vp_h > 10.0 {
-                                        let fw = frame.width as f32;
-                                        let fh = frame.height as f32;
-                                        let ratio = if fill {
-                                            (vp_w / fw).max(vp_h / fh)
-                                        } else {
-                                            (vp_w / fw).min(vp_h / fh)
-                                        };
-                                        (
-                                            (fw * ratio).round().max(1.0) as u32,
-                                            (fh * ratio).round().max(1.0) as u32,
-                                        )
-                                    } else {
-                                        (frame.width, frame.height)
-                                    }
-                                };
-
-                                let processed =
-                                    if target_w != frame.width || target_h != frame.height {
-                                        dyn_img.resize_exact(
-                                            target_w,
-                                            target_h,
-                                            image::imageops::FilterType::CatmullRom,
-                                        )
-                                    } else {
-                                        dyn_img
-                                    };
-
-                                let mut rgba: RgbaImage = processed.to_rgba8();
+                                let mut rgba: RgbaImage = dyn_img.to_rgba8();
                                 for pixel in rgba.pixels_mut() {
                                     pixel.0.swap(0, 2);
                                 }
                                 let render_img = Arc::new(RenderImage::new(vec![Frame::new(rgba)]));
-                                if let Ok(mut guard) = frame_writer.lock() {
-                                    *guard = Some(FramePacket {
-                                        width: frame.width,
-                                        height: frame.height,
-                                        image: render_img,
-                                    });
-                                }
+                                Some(FramePacket {
+                                    width: frame.width,
+                                    height: frame.height,
+                                    image: render_img,
+                                })
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+
+                        if let Some(pkt) = decoded {
+                            if let Ok(mut guard) = frame_writer.lock() {
+                                *guard = Some(pkt);
                             }
                         }
                     }
@@ -324,7 +309,7 @@ impl RemoteDesktopWindow {
                     }
                 });
 
-                let _ = tokio::join!(rx_task, tx_task);
+                let _ = tokio::join!(rx_task, decode_task, tx_task);
             }
         });
 
@@ -347,9 +332,9 @@ impl RemoteDesktopWindow {
             current_frame: frame_slot,
             input_tx,
             viewport_bounds,
-            scale_factor,
             fill_screen,
-            feedback_text: "Listo • Reescalado nítido activo".into(),
+            last_mouse_send: Instant::now(),
+            feedback_text: "Listo • Aceleración por GPU y flujo de baja latencia activos".into(),
             focus_handle,
         }
     }
@@ -402,15 +387,11 @@ impl RemoteDesktopWindow {
 }
 
 impl Render for RemoteDesktopWindow {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if let Ok(mut sf) = self.scale_factor.lock() {
-            *sf = window.scale_factor();
-        }
-
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_fill = self.fill_screen.lock().map(|g| *g).unwrap_or(false);
         let frame_pkt = self.current_frame.lock().ok().and_then(|g| g.clone());
         let resolution_label = match &frame_pkt {
-            Some(f) => format!("Origen: {}x{}", f.width, f.height),
+            Some(f) => format!("Stream: {}x{}", f.width, f.height),
             None => "Conectando...".to_string(),
         };
 
@@ -561,6 +542,12 @@ impl Render for RemoteDesktopWindow {
                     .overflow_hidden()
                     .relative()
                     .on_mouse_move(cx.listener(|view, ev: &MouseMoveEvent, _, _| {
+                        // Limitar eventos MouseMove a ~60Hz para no saturar la cola de entrada
+                        if view.last_mouse_send.elapsed() < Duration::from_millis(16) {
+                            return;
+                        }
+                        view.last_mouse_send = Instant::now();
+
                         if let Ok(b) = view.viewport_bounds.lock() {
                             if b.size.width > px(0.0) && b.size.height > px(0.0) {
                                 let frame_opt =
@@ -742,7 +729,7 @@ impl DashboardView {
 
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
-                .timer(Duration::from_millis(400))
+                .timer(Duration::from_millis(500))
                 .await;
             let _ = this.update(cx, |view, cx| {
                 if let Ok(mut guard) = status_reader.lock() {
@@ -1773,6 +1760,7 @@ fn configure_server() -> Result<ServerConfig> {
 
     let mut transport = quinn::TransportConfig::default();
     transport.keep_alive_interval(Some(Duration::from_secs(5)));
+    transport.max_concurrent_bidi_streams(512u32.into());
     server_config.transport_config(Arc::new(transport));
 
     Ok(server_config)

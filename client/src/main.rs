@@ -2,7 +2,11 @@ use anyhow::Result;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use dav_server::{fakels::FakeLs, localfs::LocalFs, DavHandler};
 use enigo::{Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
-use hyper::service::service_fn;
+use hyper::{
+    body::{Body, Bytes, Frame as HyperFrame, Incoming},
+    service::service_fn,
+    Request, Response,
+};
 use hyper_util::{
     rt::{TokioExecutor, TokioIo},
     server::conn::auto::Builder,
@@ -17,15 +21,42 @@ use std::{
     collections::VecDeque,
     convert::Infallible,
     net::SocketAddr,
+    path::PathBuf,
+    pin::Pin,
     sync::{
         atomic::{AtomicI32, Ordering},
         Arc, Mutex,
     },
+    task::{Context, Poll},
     time::Duration,
 };
 use tokio::net::{TcpListener, TcpStream};
 use uuid::Uuid;
 use xcap::Monitor;
+
+/// Cuerpo HTTP con longitud exacta para evitar Transfer-Encoding: chunked en Windows WebClient (MRxDAV)
+struct ExactBytesBody(Option<Bytes>);
+
+impl Body for ExactBytesBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<std::result::Result<HyperFrame<Self::Data>, Self::Error>>> {
+        Poll::Ready(self.0.take().map(|b| Ok(HyperFrame::data(b))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.0.is_none()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        let len = self.0.as_ref().map(|b| b.len() as u64).unwrap_or(0);
+        hyper::body::SizeHint::with_exact(len)
+    }
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -33,7 +64,6 @@ async fn main() -> Result<()> {
         .install_default()
         .unwrap();
 
-    // Evitar suspensión del sistema e inactividad de red mientras el agente esté corriendo
     let _system_awake = keepawake::Builder::default()
         .idle(true)
         .sleep(true)
@@ -47,8 +77,18 @@ async fn main() -> Result<()> {
         .unwrap_or_else(|| "127.0.0.1:4433".to_string());
     let server_addr: SocketAddr = server_addr_str.parse()?;
 
-    let webdav_addr = start_local_webdav().await?;
-    println!("📂 Servicio WebDAV interno listo en {}", webdav_addr);
+    // Permite pasar opcionalmente una ruta específica como 2do argumento: ./client <IP:4433> [CARPETA]
+    let webdav_root = std::env::args()
+        .nth(2)
+        .map(PathBuf::from)
+        .unwrap_or(std::env::current_dir()?);
+
+    let webdav_addr = start_local_webdav(webdav_root.clone()).await?;
+    println!(
+        "📂 Servicio WebDAV listo en {} (Carpeta: {})",
+        webdav_addr,
+        webdav_root.display()
+    );
 
     let info = ClientInfo {
         id: Uuid::new_v4(),
@@ -152,7 +192,6 @@ async fn handle_server_stream(
 async fn handle_remote_desktop(mut send: SendStream, mut recv: RecvStream) -> Result<()> {
     println!("🖥️ Escritorio remoto iniciado");
 
-    // Mantener activo el subsistema gráfico/pantalla durante la sesión remota
     let _display_awake = keepawake::Builder::default()
         .display(true)
         .idle(true)
@@ -259,7 +298,6 @@ async fn handle_remote_desktop(mut send: SendStream, mut recv: RecvStream) -> Re
         loop {
             let start = std::time::Instant::now();
 
-            // Si no hay monitor activo (o se desconectó al cerrar la tapa), buscar uno nuevo
             if active_monitor.is_none() {
                 if let Ok(monitors) = Monitor::all() {
                     if let Some(m) = monitors.into_iter().next() {
@@ -276,18 +314,35 @@ async fn handle_remote_desktop(mut send: SendStream, mut recv: RecvStream) -> Re
             if let Some(ref monitor) = active_monitor {
                 match monitor.capture_image() {
                     Ok(rgba_img) => {
-                        let width = rgba_img.width();
-                        let height = rgba_img.height();
+                        let raw_w = rgba_img.width();
+                        let raw_h = rgba_img.height();
 
-                        // Mantener las dimensiones lógicas para enigo (evita desfase 2x en pantallas Retina/HiDPI)
+                        // Coordenadas lógicas para precisión exacta del mouse en pantallas Retina
                         if let (Ok(lw), Ok(lh)) = (monitor.width(), monitor.height()) {
                             cap_w.store(lw as i32, Ordering::Relaxed);
                             cap_h.store(lh as i32, Ordering::Relaxed);
                         }
 
+                        let dyn_img = image::DynamicImage::ImageRgba8(rgba_img);
+                        // Limitar ancho máximo a 1920px para eliminar saturación de red Wi-Fi manteniendo nitidez
+                        let scaled_img = if raw_w > 1920 {
+                            let target_h =
+                                ((raw_h as f32) * (1920.0 / raw_w as f32)).round() as u32;
+                            dyn_img.resize_exact(
+                                1920,
+                                target_h,
+                                image::imageops::FilterType::Triangle,
+                            )
+                        } else {
+                            dyn_img
+                        };
+
+                        let width = scaled_img.width();
+                        let height = scaled_img.height();
+                        let rgb_img = scaled_img.to_rgb8();
+
                         let mut jpeg_data = Vec::new();
-                        let mut encoder = JpegEncoder::new_with_quality(&mut jpeg_data, 85);
-                        let rgb_img = image::DynamicImage::ImageRgba8(rgba_img).to_rgb8();
+                        let mut encoder = JpegEncoder::new_with_quality(&mut jpeg_data, 75);
                         encoder.encode(&rgb_img, width, height, image::ExtendedColorType::Rgb8)?;
 
                         let frame = VideoFrame {
@@ -305,21 +360,19 @@ async fn handle_remote_desktop(mut send: SendStream, mut recv: RecvStream) -> Re
                         }
                     }
                     Err(_) => {
-                        // El monitor se desconectó (ej. cierre de tapa); forzar re-detección
                         active_monitor = None;
                         std::thread::sleep(Duration::from_millis(250));
                         continue;
                     }
                 }
             } else {
-                // Esperar a que aparezca una pantalla activa o virtual
                 std::thread::sleep(Duration::from_millis(300));
                 continue;
             }
 
             let elapsed = start.elapsed();
-            if elapsed < Duration::from_millis(50) {
-                std::thread::sleep(Duration::from_millis(50) - elapsed);
+            if elapsed < Duration::from_millis(33) {
+                std::thread::sleep(Duration::from_millis(33) - elapsed);
             }
         }
         Ok(())
@@ -473,14 +526,20 @@ async fn inject_virtual_camera(mut recv: RecvStream) -> Result<()> {
     Ok(())
 }
 
-async fn start_local_webdav() -> Result<SocketAddr> {
+async fn start_local_webdav(root_dir: PathBuf) -> Result<SocketAddr> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
 
-    let root_dir = std::env::current_dir()?;
+    // public=true, case_insensitive=true, macos=true en macOS para listar subcarpetas correctamente
     let dav_server = DavHandler::builder()
-        .filesystem(LocalFs::new(root_dir, false, false, false))
+        .filesystem(LocalFs::new(
+            root_dir,
+            true,
+            true,
+            cfg!(target_os = "macos"),
+        ))
         .locksystem(FakeLs::new())
+        .autoindex(true, true)
         .build_handler();
 
     tokio::spawn(async move {
@@ -489,9 +548,34 @@ async fn start_local_webdav() -> Result<SocketAddr> {
                 let io = TokioIo::new(stream);
                 let dav = dav_server.clone();
                 tokio::spawn(async move {
-                    let service = service_fn(move |req| {
+                    let service = service_fn(move |req: Request<Incoming>| {
                         let dav = dav.clone();
-                        async move { Ok::<_, Infallible>(dav.handle(req).await) }
+                        async move {
+                            let resp = dav.handle(req).await;
+                            let (mut parts, mut body) = resp.into_parts();
+                            let mut full_bytes = Vec::new();
+
+                            while let Some(frame_res) = body.frame().await {
+                                if let Ok(frame) = frame_res {
+                                    if let Ok(data) = frame.into_data() {
+                                        full_bytes.extend_from_slice(&data);
+                                    }
+                                }
+                            }
+
+                            // Enviar Content-Length explícito en lugar de chunked para Windows WebClient e IDEs
+                            parts.headers.remove(hyper::header::TRANSFER_ENCODING);
+                            parts.headers.insert(
+                                hyper::header::CONTENT_LENGTH,
+                                hyper::header::HeaderValue::from(full_bytes.len()),
+                            );
+
+                            let bytes = Bytes::from(full_bytes);
+                            Ok::<_, Infallible>(Response::from_parts(
+                                parts,
+                                ExactBytesBody(Some(bytes)),
+                            ))
+                        }
                     });
                     let _ = Builder::new(TokioExecutor::new())
                         .serve_connection(io, service)
@@ -540,6 +624,7 @@ fn configure_client() -> Result<ClientConfig> {
     let mut client_config = ClientConfig::with_root_certificates(Arc::new(roots))?;
     let mut transport = quinn::TransportConfig::default();
     transport.keep_alive_interval(Some(Duration::from_secs(5)));
+    transport.max_concurrent_bidi_streams(512u32.into());
     client_config.transport_config(Arc::new(transport));
 
     Ok(client_config)
