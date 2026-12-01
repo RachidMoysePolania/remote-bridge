@@ -5777,8 +5777,10 @@ dependencies = [
  "protocol",
  "quinn",
  "rcgen",
+ "resvg",
  "rustls",
  "tempfile",
+ "tiny-skia",
  "tokio",
  "uuid",
 ]

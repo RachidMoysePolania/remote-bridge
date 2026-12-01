@@ -1,4 +1,9 @@
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
+mod autostart;
+
 use anyhow::Result;
+use autostart::CliAction;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use dav_server::{fakels::FakeLs, localfs::LocalFs, DavHandler};
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
@@ -15,7 +20,7 @@ use hyper_util::{
 use image::codecs::jpeg::JpegEncoder;
 use protocol::{
     AudioPacket, CameraPacket, ClientInfo, ControlMessage, InputEvent, MouseBtn, RemoteShortcut,
-    SpecialKey, StreamRequest, VideoFrame,
+    SpecialKey, StreamRequest, TerminalInput, TerminalOutput, VideoFrame,
 };
 use quinn::{ClientConfig, Endpoint, RecvStream, SendStream};
 use std::{
@@ -25,42 +30,110 @@ use std::{
     path::PathBuf,
     pin::Pin,
     sync::{
-        atomic::{AtomicI32, Ordering},
+        atomic::{AtomicBool, AtomicI32, Ordering},
         Arc, Mutex,
     },
     task::{Context, Poll},
     time::Duration,
 };
-use tokio::net::{TcpListener, TcpStream};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    process::Command as TokioCommand,
+    sync::{mpsc, watch},
+};
 use uuid::Uuid;
 use xcap::Monitor;
 
-/// Cuerpo HTTP con longitud exacta para evitar Transfer-Encoding: chunked en Windows WebClient (MRxDAV)
-struct ExactBytesBody(Option<Bytes>);
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_INPUT_EVENT_BYTES: usize = 1024 * 1024;
+const MAX_AUDIO_PACKET_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CAMERA_PACKET_BYTES: usize = 16 * 1024 * 1024;
 
-impl Body for ExactBytesBody {
+/// Cuerpo HTTP con longitud exacta para evitar Transfer-Encoding: chunked en Windows WebClient (MRxDAV),
+/// transmitiendo en streaming cuando dav-server ya provee Content-Length (evita cargar archivos grandes en RAM).
+enum WebDavBody {
+    Buffered(Option<Bytes>),
+    Streamed {
+        inner: dav_server::body::Body,
+        remaining: u64,
+    },
+}
+
+impl Body for WebDavBody {
     type Data = Bytes;
-    type Error = Infallible;
+    type Error = std::io::Error;
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
+        cx: &mut Context<'_>,
     ) -> Poll<Option<std::result::Result<HyperFrame<Self::Data>, Self::Error>>> {
-        Poll::Ready(self.0.take().map(|b| Ok(HyperFrame::data(b))))
+        match self.as_mut().get_mut() {
+            WebDavBody::Buffered(opt) => {
+                Poll::Ready(opt.take().map(|b| Ok(HyperFrame::data(b))))
+            }
+            WebDavBody::Streamed { inner, remaining } => {
+                let res = Pin::new(inner).poll_frame(cx);
+                if let Poll::Ready(Some(Ok(ref frame))) = res {
+                    if let Some(data) = frame.data_ref() {
+                        *remaining = remaining.saturating_sub(data.len() as u64);
+                    }
+                }
+                res
+            }
+        }
     }
 
     fn is_end_stream(&self) -> bool {
-        self.0.is_none()
+        match self {
+            WebDavBody::Buffered(opt) => opt.is_none(),
+            WebDavBody::Streamed { inner, .. } => inner.is_end_stream(),
+        }
     }
 
     fn size_hint(&self) -> hyper::body::SizeHint {
-        let len = self.0.as_ref().map(|b| b.len() as u64).unwrap_or(0);
-        hyper::body::SizeHint::with_exact(len)
+        match self {
+            WebDavBody::Buffered(opt) => {
+                let len = opt.as_ref().map(|b| b.len() as u64).unwrap_or(0);
+                hyper::body::SizeHint::with_exact(len)
+            }
+            WebDavBody::Streamed { remaining, .. } => {
+                hyper::body::SizeHint::with_exact(*remaining)
+            }
+        }
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    let raw_args: Vec<String> = std::env::args().collect();
+    let is_daemon_flag = raw_args.iter().skip(1).any(|a| a == "--daemon");
+    if !is_daemon_flag {
+        autostart::attach_parent_console();
+    }
+
+    match autostart::parse_cli_args(raw_args)? {
+        CliAction::Help => {
+            autostart::print_help();
+            Ok(())
+        }
+        CliAction::Uninstall => autostart::uninstall_autostart_and_stop(),
+        CliAction::Run(cfg) => {
+            if !cfg.daemon && !cfg.foreground {
+                return autostart::install_and_launch_background(&cfg);
+            }
+
+            if cfg.daemon {
+                let _ = autostart::prepare_log_file();
+                autostart::record_current_pid();
+            }
+
+            let rt = tokio::runtime::Runtime::new()?;
+            rt.block_on(run_client(cfg.server_addr, cfg.webdav_root))
+        }
+    }
+}
+
+async fn run_client(server_addr: SocketAddr, webdav_root: PathBuf) -> Result<()> {
     rustls::crypto::ring::default_provider()
         .install_default()
         .unwrap();
@@ -72,16 +145,6 @@ async fn main() -> Result<()> {
         .app_name("RemoteBridgeClient")
         .create()
         .ok();
-
-    let server_addr_str = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "127.0.0.1:4433".to_string());
-    let server_addr: SocketAddr = server_addr_str.parse()?;
-
-    let webdav_root = std::env::args()
-        .nth(2)
-        .map(PathBuf::from)
-        .unwrap_or(std::env::current_dir()?);
 
     let webdav_addr = start_local_webdav(webdav_root.clone()).await?;
     println!(
@@ -102,7 +165,7 @@ async fn main() -> Result<()> {
 
     loop {
         println!("🔄 Conectando al servidor en {}...", server_addr);
-        match connect_and_run(&endpoint, server_addr, &info, webdav_addr).await {
+        match connect_and_run(&endpoint, server_addr, &info, webdav_addr, &webdav_root).await {
             Ok(_) => println!("Conexión cerrada limpiamente."),
             Err(e) => eprintln!("⚠️ Conexión perdida ({}). Reintentando en 5s...", e),
         }
@@ -115,6 +178,7 @@ async fn connect_and_run(
     server_addr: SocketAddr,
     info: &ClientInfo,
     webdav_addr: SocketAddr,
+    webdav_root: &PathBuf,
 ) -> Result<()> {
     let conn = endpoint.connect(server_addr, "localhost")?.await?;
     println!("🔒 Túnel QUIC establecido con {}", server_addr);
@@ -139,8 +203,9 @@ async fn connect_and_run(
 
     loop {
         let (send, recv) = conn.accept_bi().await?;
+        let root_dir = webdav_root.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle_server_stream(send, recv, webdav_addr).await {
+            if let Err(e) = handle_server_stream(send, recv, webdav_addr, root_dir).await {
                 eprintln!("Error en stream bidireccional: {}", e);
             }
         });
@@ -151,10 +216,14 @@ async fn handle_server_stream(
     mut send: SendStream,
     mut recv: RecvStream,
     webdav_addr: SocketAddr,
+    webdav_root: PathBuf,
 ) -> Result<()> {
     let mut len_buf = [0u8; 4];
     recv.read_exact(&mut len_buf).await?;
     let len = u32::from_be_bytes(len_buf) as usize;
+    if len == 0 || len > MAX_HEADER_BYTES {
+        anyhow::bail!("Tamaño de cabecera inválido: {}", len);
+    }
 
     let mut header_buf = vec![0u8; len];
     recv.read_exact(&mut header_buf).await?;
@@ -183,9 +252,256 @@ async fn handle_server_stream(
         StreamRequest::RemoteDesktop => {
             handle_remote_desktop(send, recv).await?;
         }
+        StreamRequest::Terminal => {
+            handle_terminal(send, recv, webdav_root).await?;
+        }
         _ => {}
     }
 
+    Ok(())
+}
+
+async fn send_terminal_output(send: &mut SendStream, msg: &TerminalOutput) -> Result<()> {
+    let encoded = bincode::serialize(msg)?;
+    let len = (encoded.len() as u32).to_be_bytes();
+    send.write_all(&len).await?;
+    send.write_all(&encoded).await?;
+    Ok(())
+}
+
+fn interrupt_child_processes(shell_pid: u32) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let ps_cmd = format!(
+            "Get-CimInstance Win32_Process -Filter 'ParentProcessId={}' | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}",
+            shell_pid
+        );
+        let _ = std::process::Command::new("powershell.exe")
+            .args(["-NoLogo", "-NoProfile", "-Command", &ps_cmd])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = std::process::Command::new("pkill")
+            .args(["-INT", "-P", &shell_pid.to_string()])
+            .output();
+    }
+}
+
+async fn handle_terminal(
+    mut send: SendStream,
+    mut recv: RecvStream,
+    working_dir: PathBuf,
+) -> Result<()> {
+    println!("💻 Terminal remota iniciada en {}", working_dir.display());
+
+    #[cfg(target_os = "windows")]
+    let (shell_label, mut cmd) = {
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let mut c = TokioCommand::new("powershell.exe");
+        c.args(["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "-"]);
+        c.creation_flags(CREATE_NO_WINDOW);
+        ("PowerShell".to_string(), c)
+    };
+
+    #[cfg(not(target_os = "windows"))]
+    let (shell_label, mut cmd) = {
+        let shell = std::env::var("SHELL")
+            .ok()
+            .filter(|s| std::path::Path::new(s).exists())
+            .or_else(|| {
+                if cfg!(target_os = "macos") && std::path::Path::new("/bin/zsh").exists() {
+                    Some("/bin/zsh".to_string())
+                } else if std::path::Path::new("/bin/bash").exists() {
+                    Some("/bin/bash".to_string())
+                } else {
+                    Some("/bin/sh".to_string())
+                }
+            })
+            .unwrap_or_else(|| "/bin/sh".to_string());
+        let c = TokioCommand::new(&shell);
+        (shell, c)
+    };
+
+    if working_dir.exists() {
+        cmd.current_dir(&working_dir);
+    }
+    cmd.stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = send_terminal_output(
+                &mut send,
+                &TerminalOutput::Stderr(format!("No se pudo iniciar shell ({}): {}\n", shell_label, e)),
+            )
+            .await;
+            let _ = send_terminal_output(&mut send, &TerminalOutput::Exited(None)).await;
+            let _ = send.finish();
+            return Ok(());
+        }
+    };
+
+    let shell_pid = child.id();
+    let mut child_stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("No se pudo obtener stdin del shell"))?;
+    let mut child_stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("No se pudo obtener stdout del shell"))?;
+    let mut child_stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("No se pudo obtener stderr del shell"))?;
+
+    #[cfg(target_os = "windows")]
+    {
+        let _ = child_stdin
+            .write_all(
+                b"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8\n",
+            )
+            .await;
+        let _ = child_stdin.flush().await;
+    }
+
+    let _ = send_terminal_output(
+        &mut send,
+        &TerminalOutput::Ready {
+            shell: shell_label,
+            cwd: working_dir.display().to_string(),
+        },
+    )
+    .await;
+
+    let (out_tx, mut out_rx) = mpsc::channel::<TerminalOutput>(128);
+    let stdout_tx = out_tx.clone();
+    let stdout_task = tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        loop {
+            match child_stdout.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    if stdout_tx.send(TerminalOutput::Stdout(text)).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let stderr_tx = out_tx.clone();
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        loop {
+            match child_stderr.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    if stderr_tx.send(TerminalOutput::Stderr(text)).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    drop(out_tx);
+
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let writer_shutdown_tx = shutdown_tx.clone();
+    let mut writer_shutdown = shutdown_rx.clone();
+    let writer_task = tokio::spawn(async move {
+        loop {
+            let msg = tokio::select! {
+                item = out_rx.recv() => match item {
+                    Some(m) => m,
+                    None => break,
+                },
+                _ = writer_shutdown.changed() => break,
+            };
+            if send_terminal_output(&mut send, &msg).await.is_err() {
+                let _ = writer_shutdown_tx.send(true);
+                break;
+            }
+        }
+        send
+    });
+
+    let input_shutdown_tx = shutdown_tx.clone();
+    let input_task = tokio::spawn(async move {
+        loop {
+            let mut len_buf = [0u8; 4];
+            let read_len = tokio::select! {
+                res = recv.read_exact(&mut len_buf) => res,
+                _ = shutdown_rx.changed() => break,
+            };
+            if read_len.is_err() {
+                break;
+            }
+            let len = u32::from_be_bytes(len_buf) as usize;
+            if len == 0 || len > MAX_INPUT_EVENT_BYTES {
+                break;
+            }
+            let mut buf = vec![0u8; len];
+            let read_body = tokio::select! {
+                res = recv.read_exact(&mut buf) => res,
+                _ = shutdown_rx.changed() => break,
+            };
+            if read_body.is_err() {
+                break;
+            }
+
+            if let Ok(input) = bincode::deserialize::<TerminalInput>(&buf) {
+                match input {
+                    TerminalInput::Command(line) => {
+                        let mut bytes = line.into_bytes();
+                        if !bytes.ends_with(b"\n") {
+                            bytes.push(b'\n');
+                        }
+                        if child_stdin.write_all(&bytes).await.is_err()
+                            || child_stdin.flush().await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    TerminalInput::Interrupt => {
+                        if let Some(pid) = shell_pid {
+                            tokio::task::spawn_blocking(move || interrupt_child_processes(pid));
+                        }
+                    }
+                }
+            }
+        }
+        let _ = recv.stop(0u32.into());
+        let _ = input_shutdown_tx.send(true);
+    });
+
+    let mut wait_shutdown = shutdown_tx.subscribe();
+    let exit_code = tokio::select! {
+        status = child.wait() => status.ok().and_then(|s| s.code()),
+        _ = wait_shutdown.changed() => {
+            let _ = child.kill().await;
+            None
+        }
+    };
+
+    let _ = shutdown_tx.send(true);
+    stdout_task.abort();
+    stderr_task.abort();
+    let _ = input_task.await;
+    if let Ok(mut send) = writer_task.await {
+        let _ = send_terminal_output(&mut send, &TerminalOutput::Exited(exit_code)).await;
+        let _ = send.finish();
+    }
+    println!("💻 Terminal remota finalizada");
     Ok(())
 }
 
@@ -203,103 +519,135 @@ async fn handle_remote_desktop(mut send: SendStream, mut recv: RecvStream) -> Re
 
     let screen_w = Arc::new(AtomicI32::new(1920));
     let screen_h = Arc::new(AtomicI32::new(1080));
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (input_tx, mut input_rx) = mpsc::channel::<InputEvent>(256);
 
-    let in_w = screen_w.clone();
-    let in_h = screen_h.clone();
-    let input_task = tokio::task::spawn_blocking(move || -> Result<()> {
-        let mut enigo = Enigo::new(&Settings::default())?;
-        let rt = tokio::runtime::Handle::current();
-        let mut scroll_acc_x: f32 = 0.0;
-        let mut scroll_acc_y: f32 = 0.0;
-
+    let rx_stop = stop_flag.clone();
+    let rx_shutdown_tx = shutdown_tx.clone();
+    let mut rx_shutdown = shutdown_rx.clone();
+    let input_rx_task = tokio::spawn(async move {
         loop {
             let mut len_buf = [0u8; 4];
-            if rt.block_on(recv.read_exact(&mut len_buf)).is_err() {
+            let read_len = tokio::select! {
+                res = recv.read_exact(&mut len_buf) => res,
+                _ = rx_shutdown.changed() => {
+                    let _ = recv.stop(0u32.into());
+                    break;
+                }
+            };
+            if read_len.is_err() {
                 break;
             }
             let len = u32::from_be_bytes(len_buf) as usize;
-            let mut buf = vec![0u8; len];
-            if rt.block_on(recv.read_exact(&mut buf)).is_err() {
+            if len == 0 || len > MAX_INPUT_EVENT_BYTES {
+                let _ = recv.stop(0u32.into());
                 break;
             }
-
+            let mut buf = vec![0u8; len];
+            let read_body = tokio::select! {
+                res = recv.read_exact(&mut buf) => res,
+                _ = rx_shutdown.changed() => {
+                    let _ = recv.stop(0u32.into());
+                    break;
+                }
+            };
+            if read_body.is_err() {
+                break;
+            }
             if let Ok(event) = bincode::deserialize::<InputEvent>(&buf) {
-                match event {
-                    InputEvent::MouseMove { x_norm, y_norm } => {
-                        let w = in_w.load(Ordering::Relaxed);
-                        let h = in_h.load(Ordering::Relaxed);
-                        let x = (x_norm * w as f32) as i32;
-                        let y = (y_norm * h as f32) as i32;
-                        let _ = enigo.move_mouse(x, y, Coordinate::Abs);
-                    }
-                    InputEvent::MouseDown { button } => {
-                        let _ = enigo.button(map_mouse_btn(button), Direction::Press);
-                    }
-                    InputEvent::MouseUp { button } => {
-                        let _ = enigo.button(map_mouse_btn(button), Direction::Release);
-                    }
-                    InputEvent::MouseScroll { delta_x, delta_y } => {
-                        scroll_acc_x += delta_x;
-                        scroll_acc_y += delta_y;
+                if input_tx.send(event).await.is_err() {
+                    break;
+                }
+            }
+        }
+        rx_stop.store(true, Ordering::Release);
+        let _ = rx_shutdown_tx.send(true);
+    });
 
-                        let steps_x = scroll_acc_x.trunc() as i32;
-                        if steps_x != 0 {
-                            scroll_acc_x -= steps_x as f32;
-                            let _ = enigo.scroll(-steps_x, Axis::Horizontal);
-                        }
+    let in_w = screen_w.clone();
+    let in_h = screen_h.clone();
+    let input_exec_task = tokio::task::spawn_blocking(move || -> Result<()> {
+        let mut enigo = Enigo::new(&Settings::default())?;
+        let mut scroll_acc_x: f32 = 0.0;
+        let mut scroll_acc_y: f32 = 0.0;
 
-                        let steps_y = scroll_acc_y.trunc() as i32;
-                        if steps_y != 0 {
-                            scroll_acc_y -= steps_y as f32;
-                            let _ = enigo.scroll(-steps_y, Axis::Vertical);
-                        }
-                    }
-                    InputEvent::KeyPress { key_char } => {
-                        let _ = enigo.text(&key_char.to_string());
-                    }
-                    InputEvent::SpecialKeyPress { key } => {
-                        let _ = enigo.key(map_enigo_special_key(key), Direction::Click);
-                    }
-                    InputEvent::PasteText { text } => {
-                        let _ = enigo.text(&text);
-                    }
-                    InputEvent::Shortcut(sc) => {
-                        execute_os_shortcut(&mut enigo, sc);
-                    }
-                    InputEvent::KeyCombo {
-                        ctrl,
-                        alt,
-                        shift,
-                        meta,
-                        key_char,
-                    } => {
-                        if ctrl {
-                            let _ = enigo.key(Key::Control, Direction::Press);
-                        }
-                        if alt {
-                            let _ = enigo.key(Key::Alt, Direction::Press);
-                        }
-                        if shift {
-                            let _ = enigo.key(Key::Shift, Direction::Press);
-                        }
-                        if meta {
-                            let _ = enigo.key(Key::Meta, Direction::Press);
-                        }
+        while let Some(event) = input_rx.blocking_recv() {
+            match event {
+                InputEvent::MouseMove { x_norm, y_norm } => {
+                    let w = in_w.load(Ordering::Relaxed);
+                    let h = in_h.load(Ordering::Relaxed);
+                    let x = (x_norm * w as f32) as i32;
+                    let y = (y_norm * h as f32) as i32;
+                    let _ = enigo.move_mouse(x, y, Coordinate::Abs);
+                }
+                InputEvent::MouseDown { button } => {
+                    let _ = enigo.button(map_mouse_btn(button), Direction::Press);
+                }
+                InputEvent::MouseUp { button } => {
+                    let _ = enigo.button(map_mouse_btn(button), Direction::Release);
+                }
+                InputEvent::MouseScroll { delta_x, delta_y } => {
+                    scroll_acc_x += delta_x;
+                    scroll_acc_y += delta_y;
 
-                        let _ = enigo.key(Key::Unicode(key_char), Direction::Click);
+                    let steps_x = scroll_acc_x.trunc() as i32;
+                    if steps_x != 0 {
+                        scroll_acc_x -= steps_x as f32;
+                        let _ = enigo.scroll(-steps_x, Axis::Horizontal);
+                    }
 
-                        if meta {
-                            let _ = enigo.key(Key::Meta, Direction::Release);
-                        }
-                        if shift {
-                            let _ = enigo.key(Key::Shift, Direction::Release);
-                        }
-                        if alt {
-                            let _ = enigo.key(Key::Alt, Direction::Release);
-                        }
-                        if ctrl {
-                            let _ = enigo.key(Key::Control, Direction::Release);
-                        }
+                    let steps_y = scroll_acc_y.trunc() as i32;
+                    if steps_y != 0 {
+                        scroll_acc_y -= steps_y as f32;
+                        let _ = enigo.scroll(-steps_y, Axis::Vertical);
+                    }
+                }
+                InputEvent::KeyPress { key_char } => {
+                    let _ = enigo.text(&key_char.to_string());
+                }
+                InputEvent::SpecialKeyPress { key } => {
+                    let _ = enigo.key(map_enigo_special_key(key), Direction::Click);
+                }
+                InputEvent::PasteText { text } => {
+                    let _ = enigo.text(&text);
+                }
+                InputEvent::Shortcut(sc) => {
+                    execute_os_shortcut(&mut enigo, sc);
+                }
+                InputEvent::KeyCombo {
+                    ctrl,
+                    alt,
+                    shift,
+                    meta,
+                    key_char,
+                } => {
+                    if ctrl {
+                        let _ = enigo.key(Key::Control, Direction::Press);
+                    }
+                    if alt {
+                        let _ = enigo.key(Key::Alt, Direction::Press);
+                    }
+                    if shift {
+                        let _ = enigo.key(Key::Shift, Direction::Press);
+                    }
+                    if meta {
+                        let _ = enigo.key(Key::Meta, Direction::Press);
+                    }
+
+                    let _ = enigo.key(Key::Unicode(key_char), Direction::Click);
+
+                    if meta {
+                        let _ = enigo.key(Key::Meta, Direction::Release);
+                    }
+                    if shift {
+                        let _ = enigo.key(Key::Shift, Direction::Release);
+                    }
+                    if alt {
+                        let _ = enigo.key(Key::Alt, Direction::Release);
+                    }
+                    if ctrl {
+                        let _ = enigo.key(Key::Control, Direction::Release);
                     }
                 }
             }
@@ -309,11 +657,15 @@ async fn handle_remote_desktop(mut send: SendStream, mut recv: RecvStream) -> Re
 
     let cap_w = screen_w.clone();
     let cap_h = screen_h.clone();
+    let cap_stop = stop_flag.clone();
+    let cap_shutdown_tx = shutdown_tx.clone();
+    let mut cap_shutdown_rx = shutdown_rx;
     let capture_task = tokio::task::spawn_blocking(move || -> Result<()> {
         let rt = tokio::runtime::Handle::current();
         let mut active_monitor: Option<Monitor> = None;
+        let mut jpeg_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
 
-        loop {
+        while !cap_stop.load(Ordering::Acquire) {
             let start = std::time::Instant::now();
 
             if active_monitor.is_none() {
@@ -357,21 +709,31 @@ async fn handle_remote_desktop(mut send: SendStream, mut recv: RecvStream) -> Re
                         let height = scaled_img.height();
                         let rgb_img = scaled_img.to_rgb8();
 
-                        let mut jpeg_data = Vec::new();
-                        let mut encoder = JpegEncoder::new_with_quality(&mut jpeg_data, 75);
+                        jpeg_buf.clear();
+                        let mut encoder = JpegEncoder::new_with_quality(&mut jpeg_buf, 75);
                         encoder.encode(&rgb_img, width, height, image::ExtendedColorType::Rgb8)?;
 
                         let frame = VideoFrame {
                             width,
                             height,
-                            jpeg_data,
+                            jpeg_data: std::mem::take(&mut jpeg_buf),
                         };
                         let encoded = bincode::serialize(&frame)?;
+                        jpeg_buf = frame.jpeg_data;
                         let len = (encoded.len() as u32).to_be_bytes();
 
-                        if rt.block_on(send.write_all(&len)).is_err()
-                            || rt.block_on(send.write_all(&encoded)).is_err()
-                        {
+                        let write_res = rt.block_on(async {
+                            tokio::select! {
+                                res = async {
+                                    send.write_all(&len).await?;
+                                    send.write_all(&encoded).await
+                                } => res,
+                                _ = cap_shutdown_rx.changed() => {
+                                    Err(quinn::WriteError::ClosedStream)
+                                }
+                            }
+                        });
+                        if write_res.is_err() {
                             break;
                         }
                     }
@@ -391,10 +753,13 @@ async fn handle_remote_desktop(mut send: SendStream, mut recv: RecvStream) -> Re
                 std::thread::sleep(Duration::from_millis(33) - elapsed);
             }
         }
+        let _ = send.reset(0u32.into());
+        cap_stop.store(true, Ordering::Release);
+        let _ = cap_shutdown_tx.send(true);
         Ok(())
     });
 
-    let _ = tokio::join!(input_task, capture_task);
+    let _ = tokio::join!(input_rx_task, input_exec_task, capture_task);
     println!("🖥️ Escritorio remoto finalizado");
     Ok(())
 }
@@ -425,6 +790,9 @@ async fn handle_uni_stream(mut recv: RecvStream) -> Result<()> {
     let mut len_buf = [0u8; 4];
     recv.read_exact(&mut len_buf).await?;
     let len = u32::from_be_bytes(len_buf) as usize;
+    if len == 0 || len > MAX_HEADER_BYTES {
+        anyhow::bail!("Tamaño de cabecera unidireccional inválido: {}", len);
+    }
 
     let mut header_buf = vec![0u8; len];
     recv.read_exact(&mut header_buf).await?;
@@ -442,10 +810,12 @@ async fn inject_virtual_microphone(mut recv: RecvStream) -> Result<()> {
     println!("🎙️ Passthrough de micrófono virtual iniciado");
     let audio_buffer = Arc::new(Mutex::new(VecDeque::<f32>::with_capacity(48000)));
     let consumer_buf = audio_buffer.clone();
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let thread_stop = stop_flag.clone();
 
-    std::thread::spawn(move || {
+    let audio_thread = std::thread::spawn(move || {
         let host = cpal::default_host();
-        let device = host
+        let Some(device) = host
             .output_devices()
             .ok()
             .and_then(|mut devs| {
@@ -455,7 +825,10 @@ async fn inject_virtual_microphone(mut recv: RecvStream) -> Result<()> {
                 })
             })
             .or_else(|| host.default_output_device())
-            .expect("No se encontró dispositivo de salida de audio");
+        else {
+            eprintln!("No se encontró dispositivo de salida de audio");
+            return;
+        };
 
         println!("🔊 Reproduciendo audio hacia: {:?}", device.name());
 
@@ -465,22 +838,34 @@ async fn inject_virtual_microphone(mut recv: RecvStream) -> Result<()> {
             buffer_size: cpal::BufferSize::Default,
         };
 
-        let stream = device
-            .build_output_stream(
-                &config,
-                move |output: &mut [f32], _: &cpal::OutputCallbackInfo| {
-                    let mut buf = consumer_buf.lock().unwrap();
+        let stream = match device.build_output_stream(
+            &config,
+            move |output: &mut [f32], _: &cpal::OutputCallbackInfo| {
+                if let Ok(mut buf) = consumer_buf.lock() {
                     for sample in output.iter_mut() {
                         *sample = buf.pop_front().unwrap_or(0.0);
                     }
-                },
-                |err| eprintln!("Error audio virtual: {}", err),
-                None,
-            )
-            .unwrap();
+                }
+            },
+            |err| eprintln!("Error audio virtual: {}", err),
+            None,
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("No se pudo abrir stream de audio virtual: {}", e);
+                return;
+            }
+        };
 
-        stream.play().unwrap();
-        std::thread::park();
+        if let Err(e) = stream.play() {
+            eprintln!("No se pudo iniciar reproducción de audio virtual: {}", e);
+            return;
+        }
+
+        while !thread_stop.load(Ordering::Acquire) {
+            std::thread::park_timeout(Duration::from_millis(200));
+        }
+        drop(stream);
     });
 
     loop {
@@ -489,6 +874,9 @@ async fn inject_virtual_microphone(mut recv: RecvStream) -> Result<()> {
             break;
         }
         let len = u32::from_be_bytes(len_buf) as usize;
+        if len == 0 || len > MAX_AUDIO_PACKET_BYTES {
+            break;
+        }
         let mut buf = vec![0u8; len];
         if recv.read_exact(&mut buf).await.is_err() {
             break;
@@ -503,6 +891,13 @@ async fn inject_virtual_microphone(mut recv: RecvStream) -> Result<()> {
             }
         }
     }
+
+    stop_flag.store(true, Ordering::Release);
+    audio_thread.thread().unpark();
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = audio_thread.join();
+    })
+    .await;
     Ok(())
 }
 
@@ -521,6 +916,9 @@ async fn inject_virtual_camera(mut recv: RecvStream) -> Result<()> {
             break;
         }
         let len = u32::from_be_bytes(len_buf) as usize;
+        if len == 0 || len > MAX_CAMERA_PACKET_BYTES {
+            break;
+        }
         let mut buf = vec![0u8; len];
         if recv.read_exact(&mut buf).await.is_err() {
             break;
@@ -568,21 +966,38 @@ async fn start_local_webdav(root_dir: PathBuf) -> Result<SocketAddr> {
                         async move {
                             let resp = dav.handle(req).await;
                             let (mut parts, body) = resp.into_parts();
-                            let full_bytes = match body.collect().await {
-                                Ok(collected) => collected.to_bytes(),
-                                Err(_) => Bytes::new(),
-                            };
+                            let existing_len = parts
+                                .headers
+                                .get(hyper::header::CONTENT_LENGTH)
+                                .and_then(|v| v.to_str().ok())
+                                .and_then(|s| s.parse::<u64>().ok());
 
-                            parts.headers.remove(hyper::header::TRANSFER_ENCODING);
-                            parts.headers.insert(
-                                hyper::header::CONTENT_LENGTH,
-                                hyper::header::HeaderValue::from(full_bytes.len()),
-                            );
+                            if let Some(len) = existing_len {
+                                parts.headers.remove(hyper::header::TRANSFER_ENCODING);
+                                Ok::<_, Infallible>(Response::from_parts(
+                                    parts,
+                                    WebDavBody::Streamed {
+                                        inner: body,
+                                        remaining: len,
+                                    },
+                                ))
+                            } else {
+                                let full_bytes = match body.collect().await {
+                                    Ok(collected) => collected.to_bytes(),
+                                    Err(_) => Bytes::new(),
+                                };
 
-                            Ok::<_, Infallible>(Response::from_parts(
-                                parts,
-                                ExactBytesBody(Some(full_bytes)),
-                            ))
+                                parts.headers.remove(hyper::header::TRANSFER_ENCODING);
+                                parts.headers.insert(
+                                    hyper::header::CONTENT_LENGTH,
+                                    hyper::header::HeaderValue::from(full_bytes.len()),
+                                );
+
+                                Ok::<_, Infallible>(Response::from_parts(
+                                    parts,
+                                    WebDavBody::Buffered(Some(full_bytes)),
+                                ))
+                            }
                         }
                     });
                     let _ = Builder::new(TokioExecutor::new())

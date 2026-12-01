@@ -13,7 +13,7 @@ bincode = "1.3"
 dashmap = "6.1"
 uuid = { version = "1.10", features = ["v4"] }
 anyhow = "1.0"
-image = { version = "0.25", default-features = false, features = ["jpeg"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 nokhwa = { version = "0.10", features = ["input-native"] }
 cpal = "0.15"
 gpui = { git = "https://github.com/zed-industries/zed", features = ["font-kit"] }
@@ -24,3 +24,5 @@ dav-server = "0.7"
 hyper = { version = "1.4", features = ["full"] }
 hyper-util = { version = "0.1", features = ["full"] }
 tempfile = "3.13"
+resvg = "0.49"
+tiny-skia = "0.12"

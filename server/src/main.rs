@@ -6,8 +6,8 @@ use dashmap::DashMap;
 use gpui::{
     canvas, div, img, prelude::*, px, rgb, size, AnyElement, App, Bounds, ClipboardItem, Context,
     FocusHandle, Focusable, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Render, RenderImage, ScrollDelta, ScrollWheelEvent, SharedString, Window,
-    WindowBounds, WindowOptions,
+    MouseUpEvent, Pixels, Render, RenderImage, ScrollDelta, ScrollEvent, ScrollHandle,
+    SharedString, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 use image::{Frame, RgbaImage};
 use nokhwa::{
@@ -17,21 +17,42 @@ use nokhwa::{
 };
 use protocol::{
     AudioPacket, CameraPacket, ClientInfo, ControlMessage, InputEvent, MouseBtn, RemoteShortcut,
-    SpecialKey, StreamRequest, VideoFrame,
+    SpecialKey, StreamRequest, TerminalInput, TerminalOutput, VideoFrame,
 };
 use quinn::{Connection, Endpoint, ServerConfig};
 use std::{
+    collections::VecDeque,
     net::SocketAddr,
     process::Command,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::mpsc::{UnboundedReceiver, UnboundedSender},
+    sync::{
+        mpsc::{self, Sender, UnboundedSender},
+        watch, Notify,
+    },
 };
 use uuid::Uuid;
+
+const MAX_VIDEO_FRAME_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TERMINAL_MSG_BYTES: usize = 1024 * 1024;
+const MAX_TERMINAL_LINES: usize = 2000;
+const APP_ICON_PNG: &[u8] = include_bytes!("../../assets/icon.png");
+
+fn load_app_icon_image() -> Option<Arc<RenderImage>> {
+    let dyn_img = image::load_from_memory_with_format(APP_ICON_PNG, image::ImageFormat::Png).ok()?;
+    let mut rgba: RgbaImage = dyn_img.to_rgba8();
+    for pixel in rgba.pixels_mut() {
+        pixel.0.swap(0, 2);
+    }
+    Some(Arc::new(RenderImage::new(vec![Frame::new(rgba)])))
+}
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -43,7 +64,9 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 pub struct ClientSession {
     pub info: ClientInfo,
     pub conn: Connection,
-    pub socks_addr: SocketAddr,
+    pub socks_addr: Option<SocketAddr>,
+    pub last_socks_addr: Option<SocketAddr>,
+    pub socks_shutdown: Option<watch::Sender<bool>>,
     pub webdav_addr: SocketAddr,
     pub mounted_target: Option<String>,
     pub rtt_ms: u128,
@@ -73,6 +96,55 @@ fn system_font_name() -> &'static str {
     } else {
         "Sans"
     }
+}
+
+fn mono_font_name() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "Consolas"
+    } else if cfg!(target_os = "macos") {
+        "Menlo"
+    } else {
+        "Monospace"
+    }
+}
+
+/// Elimina secuencias de escape ANSI (CSI/OSC) para mostrar texto limpio en la terminal integrada
+fn strip_ansi_codes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for nc in chars.by_ref() {
+                        if ('@'..='~').contains(&nc) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(nc) = chars.next() {
+                        if nc == '\x07' {
+                            break;
+                        }
+                        if nc == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+        } else if c != '\r' {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Monta la URL WebDAV como unidad de red según el sistema operativo del servidor
@@ -196,13 +268,22 @@ fn unmount_webdav_os(target: &str) -> Result<()> {
 struct RemoteDesktopWindow {
     hostname: String,
     os: String,
-    current_frame: Arc<Mutex<Option<FramePacket>>>,
-    input_tx: UnboundedSender<InputEvent>,
+    pending_frame: Arc<Mutex<Option<FramePacket>>>,
+    displayed_frame: Option<FramePacket>,
+    frame_dirty: Arc<AtomicBool>,
+    shutdown_tx: watch::Sender<bool>,
+    input_tx: Sender<InputEvent>,
     viewport_bounds: Arc<Mutex<Bounds<Pixels>>>,
     fill_screen: Arc<Mutex<bool>>,
     last_mouse_send: Instant,
     feedback_text: SharedString,
     focus_handle: FocusHandle,
+}
+
+impl Drop for RemoteDesktopWindow {
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+    }
 }
 
 impl Focusable for RemoteDesktopWindow {
@@ -219,14 +300,18 @@ impl RemoteDesktopWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let frame_slot: Arc<Mutex<Option<FramePacket>>> = Arc::new(Mutex::new(None));
-        let frame_writer = frame_slot.clone();
+        let pending_frame: Arc<Mutex<Option<FramePacket>>> = Arc::new(Mutex::new(None));
+        let frame_writer = pending_frame.clone();
+        let frame_dirty = Arc::new(AtomicBool::new(false));
+        let dirty_writer = frame_dirty.clone();
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let task_shutdown_tx = shutdown_tx.clone();
 
         let viewport_bounds = Arc::new(Mutex::new(Bounds::default()));
         let fill_screen = Arc::new(Mutex::new(false));
 
-        let (input_tx, mut input_rx): (UnboundedSender<InputEvent>, UnboundedReceiver<InputEvent>) =
-            tokio::sync::mpsc::unbounded_channel();
+        let (input_tx, mut input_rx) = mpsc::channel::<InputEvent>(256);
 
         tokio_handle.spawn(async move {
             if let Ok((mut send, mut recv)) = conn.open_bi().await {
@@ -234,34 +319,78 @@ impl RemoteDesktopWindow {
                     .await
                     .is_err()
                 {
+                    let _ = send.reset(0u32.into());
+                    let _ = recv.stop(0u32.into());
                     return;
                 }
 
-                let (raw_tx, mut raw_rx) = tokio::sync::watch::channel::<Option<Vec<u8>>>(None);
+                // Mailbox sin clonación: siempre conserva solo el frame JPEG más reciente
+                let raw_slot: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+                let raw_notify = Arc::new(Notify::new());
 
+                let rx_slot = raw_slot.clone();
+                let rx_notify = raw_notify.clone();
+                let mut rx_shutdown = shutdown_rx.clone();
+                let rx_shutdown_tx = task_shutdown_tx.clone();
                 let rx_task = tokio::spawn(async move {
                     loop {
                         let mut len_buf = [0u8; 4];
-                        if recv.read_exact(&mut len_buf).await.is_err() {
+                        let read_len = tokio::select! {
+                            res = recv.read_exact(&mut len_buf) => res,
+                            _ = rx_shutdown.changed() => {
+                                let _ = recv.stop(0u32.into());
+                                break;
+                            }
+                        };
+                        if read_len.is_err() {
                             break;
                         }
+
                         let len = u32::from_be_bytes(len_buf) as usize;
+                        if len == 0 || len > MAX_VIDEO_FRAME_BYTES {
+                            let _ = recv.stop(0u32.into());
+                            break;
+                        }
+
                         let mut buf = vec![0u8; len];
-                        if recv.read_exact(&mut buf).await.is_err() {
+                        let read_body = tokio::select! {
+                            res = recv.read_exact(&mut buf) => res,
+                            _ = rx_shutdown.changed() => {
+                                let _ = recv.stop(0u32.into());
+                                break;
+                            }
+                        };
+                        if read_body.is_err() {
                             break;
                         }
-                        if raw_tx.send(Some(buf)).is_err() {
-                            break;
+
+                        if let Ok(mut guard) = rx_slot.lock() {
+                            *guard = Some(buf);
                         }
+                        rx_notify.notify_one();
                     }
+                    let _ = rx_shutdown_tx.send(true);
                 });
 
+                let dec_slot = raw_slot.clone();
+                let dec_notify = raw_notify.clone();
+                let mut dec_shutdown = shutdown_rx.clone();
                 let decode_task = tokio::spawn(async move {
-                    while raw_rx.changed().await.is_ok() {
-                        let maybe_buf = raw_rx.borrow_and_update().clone();
-                        let Some(buf) = maybe_buf else {
-                            continue;
+                    loop {
+                        let maybe_buf = dec_slot.lock().ok().and_then(|mut g| g.take());
+                        let buf = match maybe_buf {
+                            Some(b) => b,
+                            None => {
+                                tokio::select! {
+                                    _ = dec_notify.notified() => continue,
+                                    _ = dec_shutdown.changed() => break,
+                                }
+                            }
                         };
+
+                        if *dec_shutdown.borrow() {
+                            break;
+                        }
 
                         let decoded =
                             tokio::task::spawn_blocking(move || -> Option<FramePacket> {
@@ -287,38 +416,78 @@ impl RemoteDesktopWindow {
                             .ok()
                             .flatten();
 
+                        if *dec_shutdown.borrow() {
+                            break;
+                        }
+
                         if let Some(pkt) = decoded {
                             if let Ok(mut guard) = frame_writer.lock() {
                                 *guard = Some(pkt);
                             }
+                            dirty_writer.store(true, Ordering::Release);
                         }
+                    }
+                    if let Ok(mut guard) = dec_slot.lock() {
+                        guard.take();
                     }
                 });
 
+                let mut tx_shutdown = shutdown_rx.clone();
+                let tx_shutdown_tx = task_shutdown_tx.clone();
                 let tx_task = tokio::spawn(async move {
-                    while let Some(ev) = input_rx.recv().await {
+                    loop {
+                        let ev = tokio::select! {
+                            ev = input_rx.recv() => match ev {
+                                Some(ev) => ev,
+                                None => break,
+                            },
+                            _ = tx_shutdown.changed() => break,
+                        };
                         if let Ok(encoded) = bincode::serialize(&ev) {
                             let len = (encoded.len() as u32).to_be_bytes();
-                            if send.write_all(&len).await.is_err()
-                                || send.write_all(&encoded).await.is_err()
-                            {
+                            let write_res = tokio::select! {
+                                res = async {
+                                    send.write_all(&len).await?;
+                                    send.write_all(&encoded).await
+                                } => res,
+                                _ = tx_shutdown.changed() => break,
+                            };
+                            if write_res.is_err() {
                                 break;
                             }
                         }
                     }
+                    let _ = send.reset(0u32.into());
+                    let _ = tx_shutdown_tx.send(true);
                 });
 
                 let _ = tokio::join!(rx_task, decode_task, tx_task);
             }
         });
 
+        cx.on_release(|view: &mut Self, cx: &mut App| {
+            let _ = view.shutdown_tx.send(true);
+            if let Some(old_frame) = view.displayed_frame.take() {
+                cx.drop_image(old_frame.image, None);
+            }
+            if let Ok(mut pending) = view.pending_frame.lock() {
+                pending.take();
+            }
+        })
+        .detach();
+
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
                 .timer(Duration::from_millis(33))
                 .await;
-            let _ = this.update(cx, |_, cx| {
-                cx.notify();
+            let keep_alive = this.update(cx, |view, cx| {
+                if view.frame_dirty.swap(false, Ordering::AcqRel) {
+                    cx.notify();
+                }
             });
+            if keep_alive.is_err() {
+                break;
+            }
         })
         .detach();
 
@@ -328,7 +497,10 @@ impl RemoteDesktopWindow {
         Self {
             hostname: info.hostname,
             os: info.os,
-            current_frame: frame_slot,
+            pending_frame,
+            displayed_frame: None,
+            frame_dirty,
+            shutdown_tx,
             input_tx,
             viewport_bounds,
             fill_screen,
@@ -339,7 +511,7 @@ impl RemoteDesktopWindow {
     }
 
     fn send_shortcut(&mut self, label: &str, sc: RemoteShortcut, cx: &mut Context<Self>) {
-        let _ = self.input_tx.send(InputEvent::Shortcut(sc));
+        let _ = self.input_tx.try_send(InputEvent::Shortcut(sc));
         self.feedback_text = format!("Atajo enviado: {}", label).into();
         cx.notify();
     }
@@ -349,7 +521,7 @@ impl RemoteDesktopWindow {
             if let Some(text) = item.text() {
                 if !text.is_empty() {
                     let chars_count = text.chars().count();
-                    let _ = self.input_tx.send(InputEvent::PasteText { text });
+                    let _ = self.input_tx.try_send(InputEvent::PasteText { text });
                     self.feedback_text =
                         format!("Texto pegado al cliente ({} caracteres)", chars_count).into();
                     cx.notify();
@@ -370,6 +542,8 @@ impl RemoteDesktopWindow {
     ) -> AnyElement {
         div()
             .id(id)
+            .flex_shrink_0()
+            .whitespace_nowrap()
             .px_2p5()
             .py_1()
             .rounded_md()
@@ -386,11 +560,19 @@ impl RemoteDesktopWindow {
 }
 
 impl Render for RemoteDesktopWindow {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Ok(mut pending) = self.pending_frame.lock() {
+            if let Some(new_frame) = pending.take() {
+                if let Some(old_frame) = self.displayed_frame.replace(new_frame) {
+                    let _ = window.drop_image(old_frame.image);
+                }
+            }
+        }
+
         let is_fill = self.fill_screen.lock().map(|g| *g).unwrap_or(false);
-        let frame_pkt = self.current_frame.lock().ok().and_then(|g| g.clone());
+        let frame_pkt = self.displayed_frame.clone();
         let resolution_label = match &frame_pkt {
-            Some(f) => format!("Stream: {}x{}", f.width, f.height),
+            Some(f) => format!("{}x{}", f.width, f.height),
             None => "Conectando...".to_string(),
         };
 
@@ -407,22 +589,33 @@ impl Render for RemoteDesktopWindow {
                 div()
                     .w_full()
                     .px_4()
-                    .py_2p5()
-                    .bg(rgb(0x18181b))
+                    .py_2()
+                    .bg(rgb(0x141418))
                     .border_b_1()
                     .border_color(rgb(0x27272a))
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap_3()
+                    .gap_2()
                     .child(
                         div()
+                            .min_w(px(0.0))
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(div().w(px(8.0)).h(px(8.0)).rounded_full().bg(rgb(0x22c55e)))
                             .child(
                                 div()
+                                    .flex_shrink_0()
+                                    .w(px(8.0))
+                                    .h(px(8.0))
+                                    .rounded_full()
+                                    .bg(rgb(0x22c55e)),
+                            )
+                            .child(
+                                div()
+                                    .min_w(px(0.0))
+                                    .truncate()
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .text_sm()
                                     .child(format!(
@@ -433,6 +626,8 @@ impl Render for RemoteDesktopWindow {
                             )
                             .child(
                                 div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .px_2()
                                     .py_0p5()
                                     .rounded_md()
@@ -445,6 +640,7 @@ impl Render for RemoteDesktopWindow {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap_1p5()
                             .child(self.toolbar_btn(
@@ -548,15 +744,15 @@ impl Render for RemoteDesktopWindow {
 
                         if let Ok(b) = view.viewport_bounds.lock() {
                             if b.size.width > px(0.0) && b.size.height > px(0.0) {
-                                let frame_opt =
-                                    view.current_frame.lock().ok().and_then(|g| g.clone());
+                                let frame_dims =
+                                    view.displayed_frame.as_ref().map(|f| (f.width, f.height));
                                 let fill = view.fill_screen.lock().map(|g| *g).unwrap_or(false);
 
-                                let (x_norm, y_norm) = if let Some(ref fp) = frame_opt {
+                                let (x_norm, y_norm) = if let Some((w, h)) = frame_dims {
                                     let vp_w: f32 = b.size.width.into();
                                     let vp_h: f32 = b.size.height.into();
-                                    let fw = fp.width as f32;
-                                    let fh = fp.height as f32;
+                                    let fw = w as f32;
+                                    let fh = h as f32;
                                     let scale = if fill {
                                         (vp_w / fw).max(vp_h / fh)
                                     } else {
@@ -580,12 +776,13 @@ impl Render for RemoteDesktopWindow {
                                             .clamp(0.0, 1.0),
                                     )
                                 };
-                                let _ =
-                                    view.input_tx.send(InputEvent::MouseMove { x_norm, y_norm });
+                                let _ = view
+                                    .input_tx
+                                    .try_send(InputEvent::MouseMove { x_norm, y_norm });
                             }
                         }
                     }))
-                    .on_scroll_wheel(cx.listener(|view, ev: &ScrollWheelEvent, _, _| {
+                    .on_scroll(cx.listener(|view, ev: &ScrollEvent, _, _| {
                         let (delta_x, delta_y) = match ev.delta {
                             ScrollDelta::Lines(pt) => (pt.x, pt.y),
                             ScrollDelta::Pixels(pt) => {
@@ -598,14 +795,14 @@ impl Render for RemoteDesktopWindow {
                         if delta_x.abs() > f32::EPSILON || delta_y.abs() > f32::EPSILON {
                             let _ = view
                                 .input_tx
-                                .send(InputEvent::MouseScroll { delta_x, delta_y });
+                                .try_send(InputEvent::MouseScroll { delta_x, delta_y });
                         }
                     }))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|view, _ev: &MouseDownEvent, window, cx| {
                             window.focus(&view.focus_handle, cx);
-                            let _ = view.input_tx.send(InputEvent::MouseDown {
+                            let _ = view.input_tx.try_send(InputEvent::MouseDown {
                                 button: MouseBtn::Left,
                             });
                         }),
@@ -613,7 +810,7 @@ impl Render for RemoteDesktopWindow {
                     .on_mouse_up(
                         MouseButton::Left,
                         cx.listener(|view, _ev: &MouseUpEvent, _, _| {
-                            let _ = view.input_tx.send(InputEvent::MouseUp {
+                            let _ = view.input_tx.try_send(InputEvent::MouseUp {
                                 button: MouseBtn::Left,
                             });
                         }),
@@ -621,7 +818,7 @@ impl Render for RemoteDesktopWindow {
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(|view, _ev: &MouseDownEvent, _, _| {
-                            let _ = view.input_tx.send(InputEvent::MouseDown {
+                            let _ = view.input_tx.try_send(InputEvent::MouseDown {
                                 button: MouseBtn::Right,
                             });
                         }),
@@ -629,7 +826,7 @@ impl Render for RemoteDesktopWindow {
                     .on_mouse_up(
                         MouseButton::Right,
                         cx.listener(|view, _ev: &MouseUpEvent, _, _| {
-                            let _ = view.input_tx.send(InputEvent::MouseUp {
+                            let _ = view.input_tx.try_send(InputEvent::MouseUp {
                                 button: MouseBtn::Right,
                             });
                         }),
@@ -641,7 +838,7 @@ impl Render for RemoteDesktopWindow {
                         if has_combo_mod {
                             if let Some(ch) = ev.keystroke.key.chars().next() {
                                 if ev.keystroke.key.len() == 1 {
-                                    let _ = view.input_tx.send(InputEvent::KeyCombo {
+                                    let _ = view.input_tx.try_send(InputEvent::KeyCombo {
                                         ctrl: mods.control,
                                         alt: mods.alt,
                                         shift: mods.shift,
@@ -656,15 +853,16 @@ impl Render for RemoteDesktopWindow {
                         if let Some(special) = map_gpui_special_key(&ev.keystroke.key) {
                             let _ = view
                                 .input_tx
-                                .send(InputEvent::SpecialKeyPress { key: special });
+                                .try_send(InputEvent::SpecialKeyPress { key: special });
                             return;
                         }
 
                         if let Some(ref key_char) = ev.keystroke.key_char {
                             if let Some(ch) = key_char.chars().next() {
                                 if !ch.is_control() {
-                                    let _ =
-                                        view.input_tx.send(InputEvent::KeyPress { key_char: ch });
+                                    let _ = view
+                                        .input_tx
+                                        .try_send(InputEvent::KeyPress { key_char: ch });
                                 }
                             }
                         }
@@ -715,7 +913,749 @@ impl Render for RemoteDesktopWindow {
                     .border_color(rgb(0x27272a))
                     .text_xs()
                     .text_color(rgb(0xa1a1aa))
+                    .truncate()
                     .child(self.feedback_text.clone()),
+            )
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TermLineKind {
+    System,
+    Command,
+    Stdout,
+    Stderr,
+}
+
+#[derive(Clone)]
+struct TermLine {
+    kind: TermLineKind,
+    text: String,
+}
+
+struct TerminalBuffer {
+    lines: VecDeque<TermLine>,
+    pending_stdout: String,
+    pending_stderr: String,
+    shell_info: String,
+    connected: bool,
+    exited: bool,
+}
+
+impl TerminalBuffer {
+    fn new() -> Self {
+        let mut lines = VecDeque::with_capacity(256);
+        lines.push_back(TermLine {
+            kind: TermLineKind::System,
+            text: "Conectando sesión de terminal remota...".to_string(),
+        });
+        Self {
+            lines,
+            pending_stdout: String::new(),
+            pending_stderr: String::new(),
+            shell_info: "Conectando...".to_string(),
+            connected: false,
+            exited: false,
+        }
+    }
+
+    fn push_line(&mut self, kind: TermLineKind, text: String) {
+        if self.lines.len() >= MAX_TERMINAL_LINES {
+            self.lines.pop_front();
+        }
+        self.lines.push_back(TermLine { kind, text });
+    }
+
+    fn push_chunk(&mut self, kind: TermLineKind, raw: &str) {
+        let clean = strip_ansi_codes(raw);
+        let partial = match kind {
+            TermLineKind::Stderr => &mut self.pending_stderr,
+            _ => &mut self.pending_stdout,
+        };
+        partial.push_str(&clean);
+
+        let mut completed = Vec::new();
+        while let Some(idx) = partial.find('\n') {
+            let line = partial[..idx].to_string();
+            partial.drain(..=idx);
+            completed.push(line);
+        }
+        if partial.len() > 8192 {
+            let chunk = std::mem::take(partial);
+            completed.push(chunk);
+        }
+        for line in completed {
+            self.push_line(kind, line);
+        }
+    }
+
+    fn flush_pending(&mut self) {
+        if !self.pending_stdout.is_empty() {
+            let text = std::mem::take(&mut self.pending_stdout);
+            self.push_line(TermLineKind::Stdout, text);
+        }
+        if !self.pending_stderr.is_empty() {
+            let text = std::mem::take(&mut self.pending_stderr);
+            self.push_line(TermLineKind::Stderr, text);
+        }
+    }
+
+    fn all_text(&self) -> String {
+        let mut out = String::new();
+        for l in &self.lines {
+            out.push_str(&l.text);
+            out.push('\n');
+        }
+        if !self.pending_stdout.is_empty() {
+            out.push_str(&self.pending_stdout);
+            out.push('\n');
+        }
+        if !self.pending_stderr.is_empty() {
+            out.push_str(&self.pending_stderr);
+            out.push('\n');
+        }
+        out
+    }
+}
+
+/// Ventana dedicada para sesión de Terminal Remota en el cliente
+struct RemoteTerminalWindow {
+    hostname: String,
+    os: String,
+    buffer: Arc<Mutex<TerminalBuffer>>,
+    dirty: Arc<AtomicBool>,
+    input_tx: Sender<TerminalInput>,
+    shutdown_tx: watch::Sender<bool>,
+    input_text: String,
+    history: Vec<String>,
+    history_idx: Option<usize>,
+    scroll_handle: ScrollHandle,
+    focus_handle: FocusHandle,
+    status_hint: SharedString,
+}
+
+impl Drop for RemoteTerminalWindow {
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+}
+
+impl Focusable for RemoteTerminalWindow {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl RemoteTerminalWindow {
+    fn new(
+        info: ClientInfo,
+        conn: Connection,
+        tokio_handle: tokio::runtime::Handle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let buffer = Arc::new(Mutex::new(TerminalBuffer::new()));
+        let dirty = Arc::new(AtomicBool::new(true));
+        let (input_tx, mut input_rx) = mpsc::channel::<TerminalInput>(128);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let rx_buf = buffer.clone();
+        let rx_dirty = dirty.clone();
+        let task_shutdown_tx = shutdown_tx.clone();
+
+        tokio_handle.spawn(async move {
+            let stream_res = conn.open_bi().await;
+            let Ok((mut send, mut recv)) = stream_res else {
+                if let Ok(mut b) = rx_buf.lock() {
+                    b.push_line(
+                        TermLineKind::Stderr,
+                        "No se pudo abrir el stream de terminal con el cliente.".to_string(),
+                    );
+                    b.exited = true;
+                }
+                rx_dirty.store(true, Ordering::Release);
+                return;
+            };
+
+            if send_stream_header(&mut send, &StreamRequest::Terminal)
+                .await
+                .is_err()
+            {
+                let _ = send.reset(0u32.into());
+                let _ = recv.stop(0u32.into());
+                return;
+            }
+
+            let mut tx_shutdown = shutdown_rx.clone();
+            let tx_shutdown_tx = task_shutdown_tx.clone();
+            let tx_task = tokio::spawn(async move {
+                loop {
+                    let cmd = tokio::select! {
+                        item = input_rx.recv() => match item {
+                            Some(c) => c,
+                            None => break,
+                        },
+                        _ = tx_shutdown.changed() => break,
+                    };
+                    if let Ok(encoded) = bincode::serialize(&cmd) {
+                        let len = (encoded.len() as u32).to_be_bytes();
+                        let write_res = tokio::select! {
+                            res = async {
+                                send.write_all(&len).await?;
+                                send.write_all(&encoded).await
+                            } => res,
+                            _ = tx_shutdown.changed() => break,
+                        };
+                        if write_res.is_err() {
+                            break;
+                        }
+                    }
+                }
+                let _ = send.reset(0u32.into());
+                let _ = tx_shutdown_tx.send(true);
+            });
+
+            let mut read_shutdown = shutdown_rx;
+            let rx_shutdown_tx = task_shutdown_tx;
+            let rx_task = tokio::spawn(async move {
+                loop {
+                    let mut len_buf = [0u8; 4];
+                    let read_len = tokio::select! {
+                        res = recv.read_exact(&mut len_buf) => res,
+                        _ = read_shutdown.changed() => {
+                            let _ = recv.stop(0u32.into());
+                            break;
+                        }
+                    };
+                    if read_len.is_err() {
+                        break;
+                    }
+                    let len = u32::from_be_bytes(len_buf) as usize;
+                    if len == 0 || len > MAX_TERMINAL_MSG_BYTES {
+                        let _ = recv.stop(0u32.into());
+                        break;
+                    }
+                    let mut buf = vec![0u8; len];
+                    let read_body = tokio::select! {
+                        res = recv.read_exact(&mut buf) => res,
+                        _ = read_shutdown.changed() => {
+                            let _ = recv.stop(0u32.into());
+                            break;
+                        }
+                    };
+                    if read_body.is_err() {
+                        break;
+                    }
+
+                    if let Ok(msg) = bincode::deserialize::<TerminalOutput>(&buf) {
+                        if let Ok(mut b) = rx_buf.lock() {
+                            match msg {
+                                TerminalOutput::Ready { shell, cwd } => {
+                                    b.connected = true;
+                                    b.shell_info = shell.clone();
+                                    b.push_line(
+                                        TermLineKind::System,
+                                        format!("Conectado • Shell: {} • Directorio: {}", shell, cwd),
+                                    );
+                                }
+                                TerminalOutput::Stdout(chunk) => {
+                                    b.push_chunk(TermLineKind::Stdout, &chunk);
+                                }
+                                TerminalOutput::Stderr(chunk) => {
+                                    b.push_chunk(TermLineKind::Stderr, &chunk);
+                                }
+                                TerminalOutput::Exited(code) => {
+                                    b.flush_pending();
+                                    b.exited = true;
+                                    b.connected = false;
+                                    let msg = match code {
+                                        Some(c) => format!("Sesión de shell finalizada (código {}).", c),
+                                        None => "Sesión de shell finalizada.".to_string(),
+                                    };
+                                    b.push_line(TermLineKind::System, msg);
+                                }
+                            }
+                        }
+                        rx_dirty.store(true, Ordering::Release);
+                    }
+                }
+                if let Ok(mut b) = rx_buf.lock() {
+                    b.flush_pending();
+                    if !b.exited {
+                        b.exited = true;
+                        b.connected = false;
+                        b.push_line(
+                            TermLineKind::System,
+                            "Conexión de terminal cerrada.".to_string(),
+                        );
+                    }
+                }
+                rx_dirty.store(true, Ordering::Release);
+                let _ = rx_shutdown_tx.send(true);
+            });
+
+            let _ = tokio::join!(tx_task, rx_task);
+        });
+
+        cx.on_release(|view: &mut Self, _cx: &mut App| {
+            let _ = view.shutdown_tx.send(true);
+        })
+        .detach();
+
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(40))
+                .await;
+            let keep_alive = this.update(cx, |view, cx| {
+                if view.dirty.swap(false, Ordering::AcqRel) {
+                    view.scroll_handle.scroll_to_bottom();
+                    cx.notify();
+                }
+            });
+            if keep_alive.is_err() {
+                break;
+            }
+        })
+        .detach();
+
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
+
+        Self {
+            hostname: info.hostname,
+            os: info.os,
+            buffer,
+            dirty,
+            input_tx,
+            shutdown_tx,
+            input_text: String::new(),
+            history: Vec::new(),
+            history_idx: None,
+            scroll_handle: ScrollHandle::new(),
+            focus_handle,
+            status_hint: "Enter: ejecutar • ↑/↓: historial • Ctrl+C: interrumpir • Ctrl+L: limpiar"
+                .into(),
+        }
+    }
+
+    fn submit_command(&mut self, cx: &mut Context<Self>) {
+        let cmd = self.input_text.trim_end_matches(['\r', '\n']).to_string();
+        self.input_text.clear();
+        self.history_idx = None;
+
+        if cmd.trim().eq_ignore_ascii_case("clear") || cmd.trim().eq_ignore_ascii_case("cls") {
+            self.clear_output(cx);
+            return;
+        }
+
+        if !cmd.trim().is_empty() {
+            if self.history.last().map(|s| s.as_str()) != Some(cmd.as_str()) {
+                self.history.push(cmd.clone());
+                if self.history.len() > 100 {
+                    self.history.remove(0);
+                }
+            }
+        }
+
+        if let Ok(mut b) = self.buffer.lock() {
+            b.flush_pending();
+            b.push_line(TermLineKind::Command, format!("$ {}", cmd));
+        }
+
+        if self.input_tx.try_send(TerminalInput::Command(cmd)).is_err() {
+            self.status_hint = "No se pudo enviar el comando: sesión cerrada.".into();
+        }
+        self.scroll_handle.scroll_to_bottom();
+        cx.notify();
+    }
+
+    fn send_interrupt(&mut self, cx: &mut Context<Self>) {
+        if let Ok(mut b) = self.buffer.lock() {
+            b.push_line(TermLineKind::System, "^C (Interrupción enviada)".to_string());
+        }
+        let _ = self.input_tx.try_send(TerminalInput::Interrupt);
+        self.scroll_handle.scroll_to_bottom();
+        cx.notify();
+    }
+
+    fn clear_output(&mut self, cx: &mut Context<Self>) {
+        if let Ok(mut b) = self.buffer.lock() {
+            b.lines.clear();
+            b.pending_stdout.clear();
+            b.pending_stderr.clear();
+        }
+        cx.notify();
+    }
+
+    fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
+        if let Some(item) = cx.read_from_clipboard() {
+            if let Some(text) = item.text() {
+                let single_line = text.replace(['\r', '\n'], " ");
+                self.input_text.push_str(&single_line);
+                cx.notify();
+            }
+        }
+    }
+
+    fn copy_output(&mut self, cx: &mut Context<Self>) {
+        if let Ok(b) = self.buffer.lock() {
+            cx.write_to_clipboard(ClipboardItem::new_string(b.all_text()));
+            self.status_hint = "Salida de la terminal copiada al portapapeles.".into();
+            cx.notify();
+        }
+    }
+
+    fn header_btn(
+        &self,
+        id: &'static str,
+        label: &str,
+        bg: gpui::Rgba,
+        on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> AnyElement {
+        div()
+            .id(id)
+            .flex_shrink_0()
+            .whitespace_nowrap()
+            .px_2p5()
+            .py_1()
+            .rounded_md()
+            .bg(bg)
+            .hover(|s| s.bg(rgb(0x3f3f46)))
+            .cursor_pointer()
+            .text_xs()
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(rgb(0xffffff))
+            .on_click(on_click)
+            .child(label.to_string())
+            .into_any_element()
+    }
+}
+
+impl Render for RemoteTerminalWindow {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (lines, pending_out, pending_err, shell_info, connected, exited) = self
+            .buffer
+            .lock()
+            .map(|b| {
+                (
+                    b.lines.iter().cloned().collect::<Vec<_>>(),
+                    b.pending_stdout.clone(),
+                    b.pending_stderr.clone(),
+                    b.shell_info.clone(),
+                    b.connected,
+                    b.exited,
+                )
+            })
+            .unwrap_or_else(|_| (Vec::new(), String::new(), String::new(), String::new(), false, true));
+
+        let dot_color = if connected {
+            rgb(0x22c55e)
+        } else if exited {
+            rgb(0xef4444)
+        } else {
+            rgb(0xeab308)
+        };
+
+        div()
+            .id("remote-terminal-root")
+            .track_focus(&self.focus_handle)
+            .size_full()
+            .font_family(system_font_name())
+            .bg(rgb(0x09090b))
+            .text_color(rgb(0xe4e4e7))
+            .flex()
+            .flex_col()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|view, _ev: &MouseDownEvent, window, cx| {
+                    window.focus(&view.focus_handle, cx);
+                }),
+            )
+            .on_key_down(cx.listener(|view, ev: &KeyDownEvent, _, cx| {
+                let mods = ev.keystroke.modifiers;
+                let key = ev.keystroke.key.to_lowercase();
+
+                if (mods.control || mods.platform) && key == "v" {
+                    view.paste_clipboard(cx);
+                    return;
+                }
+                if mods.control && key == "c" {
+                    if !view.input_text.is_empty() {
+                        view.input_text.clear();
+                        cx.notify();
+                    } else {
+                        view.send_interrupt(cx);
+                    }
+                    return;
+                }
+                if mods.control && key == "l" {
+                    view.clear_output(cx);
+                    return;
+                }
+                if mods.control && key == "u" {
+                    view.input_text.clear();
+                    cx.notify();
+                    return;
+                }
+
+                match key.as_str() {
+                    "enter" | "return" => {
+                        view.submit_command(cx);
+                    }
+                    "backspace" => {
+                        view.input_text.pop();
+                        cx.notify();
+                    }
+                    "up" | "arrowup" => {
+                        if !view.history.is_empty() {
+                            let next_idx = match view.history_idx {
+                                None => view.history.len() - 1,
+                                Some(0) => 0,
+                                Some(i) => i - 1,
+                            };
+                            view.history_idx = Some(next_idx);
+                            view.input_text = view.history[next_idx].clone();
+                            cx.notify();
+                        }
+                    }
+                    "down" | "arrowdown" => {
+                        if let Some(i) = view.history_idx {
+                            if i + 1 < view.history.len() {
+                                view.history_idx = Some(i + 1);
+                                view.input_text = view.history[i + 1].clone();
+                            } else {
+                                view.history_idx = None;
+                                view.input_text.clear();
+                            }
+                            cx.notify();
+                        }
+                    }
+                    "escape" => {
+                        view.input_text.clear();
+                        view.history_idx = None;
+                        cx.notify();
+                    }
+                    _ => {
+                        if !mods.control && !mods.alt && !mods.platform {
+                            if let Some(ref kc) = ev.keystroke.key_char {
+                                if !kc.chars().any(|c| c.is_control()) {
+                                    view.input_text.push_str(kc);
+                                    cx.notify();
+                                }
+                            }
+                        }
+                    }
+                }
+            }))
+            .child(
+                div()
+                    .w_full()
+                    .px_4()
+                    .py_2p5()
+                    .bg(rgb(0x141418))
+                    .border_b_1()
+                    .border_color(rgb(0x27272a))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .min_w(px(0.0))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .w(px(8.0))
+                                    .h(px(8.0))
+                                    .rounded_full()
+                                    .bg(dot_color),
+                            )
+                            .child(
+                                div()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_sm()
+                                    .text_color(rgb(0xffffff))
+                                    .child(format!(
+                                        "Terminal — {} ({})",
+                                        self.hostname,
+                                        self.os.to_uppercase()
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_md()
+                                    .bg(rgb(0x27272a))
+                                    .text_xs()
+                                    .text_color(rgb(0x38bdf8))
+                                    .child(shell_info),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1p5()
+                            .child(self.header_btn(
+                                "term-interrupt",
+                                "Ctrl+C",
+                                rgb(0x991b1b),
+                                cx.listener(|view, _, _, cx| {
+                                    view.send_interrupt(cx);
+                                }),
+                            ))
+                            .child(self.header_btn(
+                                "term-paste",
+                                "Pegar",
+                                rgb(0x27272a),
+                                cx.listener(|view, _, _, cx| {
+                                    view.paste_clipboard(cx);
+                                }),
+                            ))
+                            .child(self.header_btn(
+                                "term-copy",
+                                "Copiar Salida",
+                                rgb(0x27272a),
+                                cx.listener(|view, _, _, cx| {
+                                    view.copy_output(cx);
+                                }),
+                            ))
+                            .child(self.header_btn(
+                                "term-clear",
+                                "Limpiar",
+                                rgb(0x27272a),
+                                cx.listener(|view, _, _, cx| {
+                                    view.clear_output(cx);
+                                }),
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .id("term-output-scroll")
+                    .track_scroll(&self.scroll_handle)
+                    .flex_1()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .overflow_y_scroll()
+                    .p_4()
+                    .bg(rgb(0x09090b))
+                    .font_family(mono_font_name())
+                    .text_xs()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .children(lines.into_iter().map(|line| {
+                        let color = match line.kind {
+                            TermLineKind::System => rgb(0x34d399),
+                            TermLineKind::Command => rgb(0x38bdf8),
+                            TermLineKind::Stdout => rgb(0xe4e4e7),
+                            TermLineKind::Stderr => rgb(0xf87171),
+                        };
+                        let mut el = div().w_full().min_w(px(0.0)).text_color(color);
+                        if line.kind == TermLineKind::Command {
+                            el = el.font_weight(gpui::FontWeight::BOLD);
+                        }
+                        if line.text.is_empty() {
+                            el.child(" ")
+                        } else {
+                            el.child(line.text)
+                        }
+                    }))
+                    .when(!pending_out.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .text_color(rgb(0xe4e4e7))
+                                .child(pending_out),
+                        )
+                    })
+                    .when(!pending_err.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .text_color(rgb(0xf87171))
+                                .child(pending_err),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .px_4()
+                    .py_2p5()
+                    .bg(rgb(0x141418))
+                    .border_t_1()
+                    .border_color(rgb(0x27272a))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .font_family(mono_font_name())
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(0x38bdf8))
+                            .child("$"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded_md()
+                            .bg(rgb(0x09090b))
+                            .border_1()
+                            .border_color(rgb(0x27272a))
+                            .font_family(mono_font_name())
+                            .text_xs()
+                            .truncate()
+                            .text_color(if self.input_text.is_empty() {
+                                rgb(0x71717a)
+                            } else {
+                                rgb(0xffffff)
+                            })
+                            .child(if self.input_text.is_empty() {
+                                "Escribe un comando y presiona Enter...".to_string()
+                            } else {
+                                format!("{}▌", self.input_text)
+                            }),
+                    )
+                    .child(self.header_btn(
+                        "term-run",
+                        "Ejecutar",
+                        rgb(0x16a34a),
+                        cx.listener(|view, _, _, cx| {
+                            view.submit_command(cx);
+                        }),
+                    )),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .px_4()
+                    .py_1()
+                    .bg(rgb(0x101013))
+                    .border_t_1()
+                    .border_color(rgb(0x27272a))
+                    .text_xs()
+                    .text_color(rgb(0x71717a))
+                    .truncate()
+                    .child(self.status_hint.clone()),
             )
     }
 }
@@ -729,6 +1669,7 @@ struct DashboardView {
     copied_tag: Option<&'static str>,
     status_banner: SharedString,
     async_status: Arc<Mutex<Option<String>>>,
+    app_icon: Option<Arc<RenderImage>>,
 }
 
 impl DashboardView {
@@ -740,12 +1681,20 @@ impl DashboardView {
     ) -> Self {
         let async_status: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let status_reader = async_status.clone();
+        let app_icon = load_app_icon_image();
+
+        cx.on_release(|view: &mut Self, cx: &mut App| {
+            if let Some(icon) = view.app_icon.take() {
+                cx.drop_image(icon, None);
+            }
+        })
+        .detach();
 
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
                 .timer(Duration::from_millis(500))
                 .await;
-            let _ = this.update(cx, |view, cx| {
+            let keep_alive = this.update(cx, |view, cx| {
                 if let Ok(mut guard) = status_reader.lock() {
                     if let Some(msg) = guard.take() {
                         view.status_banner = msg.into();
@@ -753,6 +1702,9 @@ impl DashboardView {
                 }
                 cx.notify();
             });
+            if keep_alive.is_err() {
+                break;
+            }
         })
         .detach();
 
@@ -764,7 +1716,41 @@ impl DashboardView {
             copied_tag: None,
             status_banner: "Servidor QUIC activo en 0.0.0.0:4433".into(),
             async_status,
+            app_icon,
         }
+    }
+
+    fn toggle_socks_tunnel(&mut self, client_id: Uuid, cx: &mut Context<Self>) {
+        let Some(mut entry) = self.registry.get_mut(&client_id) else {
+            return;
+        };
+
+        if let Some(stop_tx) = entry.socks_shutdown.take() {
+            entry.socks_addr = None;
+            drop(entry);
+            let _ = stop_tx.send(true);
+            self.status_banner = "Túnel TCP (SOCKS5) detenido.".into();
+            cx.notify();
+            return;
+        }
+
+        let conn = entry.conn.clone();
+        let preferred_addr = entry.last_socks_addr;
+        match start_socks5_tunnel(&self.tokio_handle, conn, preferred_addr) {
+            Ok((addr, stop_tx)) => {
+                entry.socks_addr = Some(addr);
+                entry.last_socks_addr = Some(addr);
+                entry.socks_shutdown = Some(stop_tx);
+                drop(entry);
+                self.status_banner =
+                    format!("Túnel TCP (SOCKS5) activo en socks5h://{}", addr).into();
+            }
+            Err(e) => {
+                drop(entry);
+                self.status_banner = format!("Error al iniciar túnel TCP: {}", e).into();
+            }
+        }
+        cx.notify();
     }
 
     fn toggle_mount_webdav(&mut self, client_id: Uuid, cx: &mut Context<Self>) {
@@ -856,6 +1842,10 @@ impl DashboardView {
             let _ = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some(format!("Escritorio Remoto — {}", title_name).into()),
+                        ..Default::default()
+                    }),
                     ..Default::default()
                 },
                 |window, cx| cx.new(|cx| RemoteDesktopWindow::new(info, conn, handle, window, cx)),
@@ -863,6 +1853,32 @@ impl DashboardView {
 
             self.status_banner =
                 format!("Ventana de escritorio remoto abierta para {}", title_name).into();
+            cx.notify();
+        }
+    }
+
+    fn open_terminal_window(&mut self, client_id: Uuid, cx: &mut Context<Self>) {
+        if let Some(session) = self.registry.get(&client_id) {
+            let info = session.info.clone();
+            let conn = session.conn.clone();
+            let handle = self.tokio_handle.clone();
+            let title_name = info.hostname.clone();
+
+            let bounds = Bounds::centered(None, size(px(960.0), px(620.0)), cx);
+            let _ = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some(format!("Terminal Remota — {}", title_name).into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                |window, cx| cx.new(|cx| RemoteTerminalWindow::new(info, conn, handle, window, cx)),
+            );
+
+            self.status_banner =
+                format!("Terminal remota iniciada en {}", title_name).into();
             cx.notify();
         }
     }
@@ -889,133 +1905,252 @@ impl DashboardView {
         let mut clients: Vec<ClientSession> =
             self.registry.iter().map(|e| e.value().clone()).collect();
         clients.sort_by(|a, b| a.info.hostname.cmp(&b.info.hostname));
+        let client_count = clients.len();
 
         div()
-            .w(px(310.0))
+            .flex_shrink_0()
+            .w(px(300.0))
             .h_full()
-            .bg(rgb(0x121215))
+            .bg(rgb(0x111114))
             .border_r_1()
             .border_color(rgb(0x27272a))
             .flex()
             .flex_col()
-            .p_4()
-            .gap_3()
             .child(
                 div()
+                    .px_4()
+                    .py_3p5()
+                    .border_b_1()
+                    .border_color(rgb(0x27272a))
                     .flex()
                     .items_center()
                     .justify_between()
-                    .pb_2()
-                    .border_b_1()
-                    .border_color(rgb(0x27272a))
-                    .child(
-                        div()
-                            .text_base()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(rgb(0xf4f4f5))
-                            .child("Equipos Conectados"),
-                    )
-                    .child(
-                        div()
-                            .px_2()
-                            .py_0p5()
-                            .rounded_full()
-                            .bg(rgb(0x1e293b))
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(rgb(0x38bdf8))
-                            .child(format!("{}", clients.len())),
-                    ),
-            )
-            .children(clients.into_iter().map(|client| {
-                let id = client.info.id;
-                let is_selected = self.selected_client == Some(id);
-                let border_col = if is_selected {
-                    rgb(0x3b82f6)
-                } else {
-                    rgb(0x27272a)
-                };
-                let card_bg = if is_selected {
-                    rgb(0x1e293b)
-                } else {
-                    rgb(0x18181b)
-                };
-
-                let (dot_color, quality_label) = if client.rtt_ms < 60 {
-                    (rgb(0x22c55e), "Óptima")
-                } else if client.rtt_ms < 150 {
-                    (rgb(0xeab308), "Media")
-                } else {
-                    (rgb(0xef4444), "Alta latencia")
-                };
-
-                div()
-                    .id(SharedString::from(id.to_string()))
-                    .p_3()
-                    .rounded_lg()
-                    .bg(card_bg)
-                    .border_1()
-                    .border_color(border_col)
-                    .hover(|s| s.border_color(rgb(0x60a5fa)))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.selected_client = Some(id);
-                        cx.notify();
-                    }))
-                    .flex()
-                    .flex_col()
                     .gap_2()
                     .child(
                         div()
+                            .min_w(px(0.0))
                             .flex()
                             .items_center()
-                            .justify_between()
+                            .gap_2p5()
+                            .child(match self.app_icon.clone() {
+                                Some(icon) => div()
+                                    .flex_shrink_0()
+                                    .w(px(30.0))
+                                    .h(px(30.0))
+                                    .child(img(icon).size_full()),
+                                None => div()
+                                    .flex_shrink_0()
+                                    .w(px(10.0))
+                                    .h(px(10.0))
+                                    .rounded_full()
+                                    .bg(rgb(0x38bdf8)),
+                            })
                             .child(
                                 div()
+                                    .min_w(px(0.0))
                                     .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(div().w(px(8.0)).h(px(8.0)).rounded_full().bg(dot_color))
+                                    .flex_col()
+                                    .gap_0p5()
                                     .child(
                                         div()
-                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .min_w(px(0.0))
+                                            .truncate()
                                             .text_sm()
-                                            .text_color(rgb(0xffffff))
-                                            .child(client.info.hostname.clone()),
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(rgb(0xf4f4f5))
+                                            .child("Remote Bridge"),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w(px(0.0))
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(rgb(0x71717a))
+                                            .child("Servidor QUIC • :4433"),
                                     ),
-                            )
-                            .child(
-                                div()
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded_md()
-                                    .bg(rgb(0x27272a))
-                                    .text_xs()
-                                    .text_color(rgb(0xd4d4d8))
-                                    .child(client.info.os.to_uppercase()),
                             ),
                     )
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .px_2p5()
+                            .py_0p5()
+                            .rounded_full()
+                            .bg(if client_count > 0 {
+                                rgb(0x0f2942)
+                            } else {
+                                rgb(0x27272a)
+                            })
                             .text_xs()
-                            .text_color(rgb(0xa1a1aa))
-                            .child(format!("ID: {}...", &id.to_string()[..8]))
-                            .child(format!("{} ({} ms)", quality_label, client.rtt_ms)),
-                    )
-                    .child(
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(if client_count > 0 {
+                                rgb(0x38bdf8)
+                            } else {
+                                rgb(0xa1a1aa)
+                            })
+                            .child(format!("{}", client_count)),
+                    ),
+            )
+            .child(
+                div()
+                    .px_4()
+                    .pt_3()
+                    .pb_1p5()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(0x71717a))
+                    .child("EQUIPOS CONECTADOS"),
+            )
+            .child(
+                div()
+                    .id("sidebar-clients-scroll")
+                    .flex_1()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .overflow_y_scroll()
+                    .px_3()
+                    .pb_3()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .when(clients.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .mt_2()
+                                .p_3p5()
+                                .rounded_lg()
+                                .bg(rgb(0x18181b))
+                                .border_1()
+                                .border_color(rgb(0x27272a))
+                                .text_xs()
+                                .text_color(rgb(0x71717a))
+                                .child("Esperando conexiones de clientes..."),
+                        )
+                    })
+                    .children(clients.into_iter().map(|client| {
+                        let id = client.info.id;
+                        let is_selected = self.selected_client == Some(id);
+                        let border_col = if is_selected {
+                            rgb(0x3b82f6)
+                        } else {
+                            rgb(0x27272a)
+                        };
+                        let card_bg = if is_selected {
+                            rgb(0x172033)
+                        } else {
+                            rgb(0x18181b)
+                        };
+
+                        let (dot_color, quality_label) = if client.rtt_ms < 60 {
+                            (rgb(0x22c55e), "Óptima")
+                        } else if client.rtt_ms < 150 {
+                            (rgb(0xeab308), "Media")
+                        } else {
+                            (rgb(0xef4444), "Alta")
+                        };
+
                         div()
+                            .id(SharedString::from(id.to_string()))
+                            .w_full()
+                            .min_w(px(0.0))
+                            .p_3()
+                            .rounded_lg()
+                            .bg(card_bg)
+                            .border_1()
+                            .border_color(border_col)
+                            .hover(|s| s.border_color(rgb(0x60a5fa)))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.selected_client = Some(id);
+                                cx.notify();
+                            }))
                             .flex()
-                            .gap_1p5()
-                            .pt_1()
-                            .child(self.mini_badge("SOCKS5", true))
-                            .child(self.mini_badge("WebDAV", client.mounted_target.is_some()))
-                            .child(self.mini_badge("CAM", client.cam_active))
-                            .child(self.mini_badge("MIC", client.mic_active)),
-                    )
-            }))
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .w(px(8.0))
+                                                    .h(px(8.0))
+                                                    .rounded_full()
+                                                    .bg(dot_color),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(px(0.0))
+                                                    .truncate()
+                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                    .text_sm()
+                                                    .text_color(rgb(0xffffff))
+                                                    .child(client.info.hostname.clone()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_md()
+                                            .bg(rgb(0x27272a))
+                                            .text_xs()
+                                            .text_color(rgb(0xd4d4d8))
+                                            .child(client.info.os.to_uppercase()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .text_xs()
+                                    .text_color(rgb(0xa1a1aa))
+                                    .child(
+                                        div()
+                                            .min_w(px(0.0))
+                                            .truncate()
+                                            .child(format!("ID: {}", &id.to_string()[..8])),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
+                                            .child(format!("{} • {} ms", quality_label, client.rtt_ms)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_1()
+                                    .pt_0p5()
+                                    .child(self.mini_badge("TCP", client.socks_addr.is_some()))
+                                    .child(self.mini_badge("WebDAV", client.mounted_target.is_some()))
+                                    .child(self.mini_badge("CAM", client.cam_active))
+                                    .child(self.mini_badge("MIC", client.mic_active)),
+                            )
+                    })),
+            )
     }
 
     fn mini_badge(&self, label: &str, active: bool) -> impl IntoElement {
@@ -1026,6 +2161,8 @@ impl DashboardView {
         };
 
         div()
+            .flex_shrink_0()
+            .whitespace_nowrap()
             .px_1p5()
             .py_0p5()
             .rounded_sm()
@@ -1044,37 +2181,123 @@ impl DashboardView {
         let body = match selected {
             Some(client) => {
                 let id = client.info.id;
+                let (dot_color, rtt_text_color, quality_label) = if client.rtt_ms < 60 {
+                    (rgb(0x22c55e), rgb(0x34d399), "Óptima")
+                } else if client.rtt_ms < 150 {
+                    (rgb(0xeab308), rgb(0xfacc15), "Media")
+                } else {
+                    (rgb(0xef4444), rgb(0xf87171), "Alta latencia")
+                };
 
                 div()
-                    .size_full()
+                    .w_full()
+                    .min_w(px(0.0))
                     .flex()
                     .flex_col()
-                    .gap_5()
+                    .gap_4()
                     .child(
                         div()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .p_4()
+                            .rounded_xl()
+                            .bg(rgb(0x141418))
+                            .border_1()
+                            .border_color(rgb(0x27272a))
                             .flex()
-                            .flex_col()
-                            .gap_1()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
                             .child(
                                 div()
-                                    .text_xl()
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .child(client.info.hostname.clone()),
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .min_w(px(0.0))
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .min_w(px(0.0))
+                                                    .truncate()
+                                                    .text_xl()
+                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                    .text_color(rgb(0xffffff))
+                                                    .child(client.info.hostname.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .whitespace_nowrap()
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded_md()
+                                                    .bg(rgb(0x27272a))
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(0xd4d4d8))
+                                                    .child(client.info.os.to_uppercase()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w(px(0.0))
+                                            .truncate()
+                                            .font_family(mono_font_name())
+                                            .text_xs()
+                                            .text_color(rgb(0x71717a))
+                                            .child(format!("UUID: {}", id)),
+                                    ),
                             )
                             .child(
-                                div().text_xs().text_color(rgb(0xa1a1aa)).child(format!(
-                                    "UUID: {} • Plataforma: {}",
-                                    id, client.info.os
-                                )),
+                                div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded_full()
+                                    .bg(rgb(0x18181b))
+                                    .border_1()
+                                    .border_color(rgb(0x27272a))
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .w(px(8.0))
+                                            .h(px(8.0))
+                                            .rounded_full()
+                                            .bg(dot_color),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(rtt_text_color)
+                                            .child(format!(
+                                                "{} ({} ms)",
+                                                quality_label, client.rtt_ms
+                                            )),
+                                    ),
                             ),
                     )
                     .child(
                         div()
+                            .w_full()
+                            .min_w(px(0.0))
                             .flex()
-                            .gap_4()
+                            .flex_col()
+                            .gap_3()
                             .child(self.socks_card(
-                                "Proxy SOCKS5 (VPN / Zscaler)",
-                                format!("socks5h://{}", client.socks_addr),
+                                id,
+                                "Túnel TCP / Proxy SOCKS5 (VPN / Zscaler)",
+                                client.socks_addr,
                                 cx,
                             ))
                             .child(self.webdav_card(
@@ -1086,8 +2309,10 @@ impl DashboardView {
                     )
                     .child(
                         div()
+                            .w_full()
+                            .min_w(px(0.0))
                             .p_4()
-                            .rounded_lg()
+                            .rounded_xl()
                             .bg(rgb(0x18181b))
                             .border_1()
                             .border_color(rgb(0x27272a))
@@ -1096,60 +2321,154 @@ impl DashboardView {
                             .gap_3()
                             .child(
                                 div()
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0xe4e4e7))
-                                    .child("Sesión Remota y Periféricos Virtuales"),
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .min_w(px(0.0))
+                                            .truncate()
+                                            .text_sm()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0xf4f4f5))
+                                            .child("Control Remoto y Terminal"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
+                                            .text_xs()
+                                            .text_color(rgb(0x71717a))
+                                            .child("Sesiones interactivas"),
+                                    ),
                             )
                             .child(
                                 div()
                                     .flex()
-                                    .gap_3()
+                                    .flex_wrap()
+                                    .gap_2p5()
                                     .child(self.action_button(
                                         "btn-open-rdp-win",
-                                        "Abrir Ventana de Escritorio Remoto",
+                                        "Abrir Escritorio Remoto",
                                         rgb(0x16a34a),
+                                        rgb(0x15803d),
                                         cx.listener(move |view, _, _, cx| {
                                             view.open_rdp_window(id, cx);
                                         }),
                                     ))
                                     .child(self.action_button(
+                                        "btn-open-term-win",
+                                        "Abrir Terminal Remota",
+                                        rgb(0x0284c7),
+                                        rgb(0x0369a1),
+                                        cx.listener(move |view, _, _, cx| {
+                                            view.open_terminal_window(id, cx);
+                                        }),
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .p_4()
+                            .rounded_xl()
+                            .bg(rgb(0x18181b))
+                            .border_1()
+                            .border_color(rgb(0x27272a))
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .min_w(px(0.0))
+                                            .truncate()
+                                            .text_sm()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0xf4f4f5))
+                                            .child("Periféricos Virtuales (Servidor → Cliente)"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
+                                            .text_xs()
+                                            .text_color(rgb(0x71717a))
+                                            .child("Passthrough en tiempo real"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_2p5()
+                                    .child(self.action_button(
                                         "btn-cam",
                                         if client.cam_active {
-                                            "Cámara Activa"
+                                            "● Cámara Activa"
                                         } else {
                                             "Enviar Cámara del Servidor"
                                         },
-                                        rgb(0x2563eb),
+                                        if client.cam_active {
+                                            rgb(0x1d4ed8)
+                                        } else {
+                                            rgb(0x2563eb)
+                                        },
+                                        rgb(0x1e40af),
                                         cx.listener(move |view, _, _, cx| {
+                                            let mut should_start = false;
                                             if let Some(mut entry) = view.registry.get_mut(&id) {
-                                                entry.cam_active = true;
+                                                if !entry.cam_active {
+                                                    entry.cam_active = true;
+                                                    should_start = true;
+                                                }
                                             }
-                                            let _ =
-                                                view.cmd_tx.send(UiCommand::StartVirtualCamera(id));
-                                            view.status_banner =
-                                                "Transmitiendo webcam del servidor al cliente..."
-                                                    .into();
+                                            if should_start {
+                                                let _ = view
+                                                    .cmd_tx
+                                                    .send(UiCommand::StartVirtualCamera(id));
+                                                view.status_banner =
+                                                    "Transmitiendo webcam del servidor al cliente..."
+                                                        .into();
+                                            }
                                             cx.notify();
                                         }),
                                     ))
                                     .child(self.action_button(
                                         "btn-mic",
                                         if client.mic_active {
-                                            "Micrófono Activo"
+                                            "● Micrófono Activo"
                                         } else {
                                             "Enviar Micrófono del Servidor"
                                         },
-                                        rgb(0x9333ea),
+                                        if client.mic_active {
+                                            rgb(0x7e22ce)
+                                        } else {
+                                            rgb(0x9333ea)
+                                        },
+                                        rgb(0x6b21a8),
                                         cx.listener(move |view, _, _, cx| {
+                                            let mut should_start = false;
                                             if let Some(mut entry) = view.registry.get_mut(&id) {
-                                                entry.mic_active = true;
+                                                if !entry.mic_active {
+                                                    entry.mic_active = true;
+                                                    should_start = true;
+                                                }
                                             }
-                                            let _ =
-                                                view.cmd_tx.send(UiCommand::StartVirtualMic(id));
-                                            view.status_banner =
-                                                "Transmitiendo micrófono del servidor al cliente..."
-                                                    .into();
+                                            if should_start {
+                                                let _ =
+                                                    view.cmd_tx.send(UiCommand::StartVirtualMic(id));
+                                                view.status_banner =
+                                                    "Transmitiendo micrófono del servidor al cliente..."
+                                                        .into();
+                                            }
                                             cx.notify();
                                         }),
                                     )),
@@ -1161,31 +2480,90 @@ impl DashboardView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_color(rgb(0x71717a))
-                .child("Selecciona una tarjeta de cliente a la izquierda para comenzar."),
+                .child(
+                    div()
+                        .max_w(px(420.0))
+                        .p_6()
+                        .rounded_xl()
+                        .bg(rgb(0x141418))
+                        .border_1()
+                        .border_color(rgb(0x27272a))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_base()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(rgb(0xf4f4f5))
+                                .child("Ningún equipo seleccionado"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0xa1a1aa))
+                                .child("Selecciona un cliente en el panel izquierdo para gestionar su túnel TCP, archivos WebDAV, escritorio remoto o terminal."),
+                        ),
+                ),
         };
 
         div()
             .flex_1()
+            .min_w(px(0.0))
             .h_full()
             .bg(rgb(0x09090b))
-            .p_5()
             .flex()
             .flex_col()
-            .gap_3()
-            .child(div().flex_1().overflow_hidden().child(body))
             .child(
                 div()
-                    .pt_2()
+                    .id("main-panel-scroll")
+                    .flex_1()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .overflow_y_scroll()
+                    .p_5()
+                    .child(body),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .px_5()
+                    .py_2()
+                    .bg(rgb(0x111114))
                     .border_t_1()
                     .border_color(rgb(0x27272a))
-                    .text_xs()
-                    .text_color(rgb(0xa1a1aa))
-                    .child(self.status_banner.clone()),
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .w(px(7.0))
+                            .h(px(7.0))
+                            .rounded_full()
+                            .bg(rgb(0x22c55e)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_xs()
+                            .text_color(rgb(0xa1a1aa))
+                            .child(self.status_banner.clone()),
+                    ),
             )
     }
 
-    fn socks_card(&self, title: &str, value: String, cx: &mut Context<Self>) -> impl IntoElement {
+    fn socks_card(
+        &self,
+        client_id: Uuid,
+        title: &str,
+        socks_addr: Option<SocketAddr>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let is_active = socks_addr.is_some();
         let is_copied = self.copied_tag == Some("socks");
         let btn_label = if is_copied { "¡Copiado!" } else { "Copiar" };
         let btn_bg = if is_copied {
@@ -1193,36 +2571,56 @@ impl DashboardView {
         } else {
             rgb(0x27272a)
         };
-        let val_for_click = value.clone();
 
-        div()
-            .flex_1()
-            .p_3()
-            .rounded_lg()
-            .bg(rgb(0x18181b))
-            .border_1()
-            .border_color(rgb(0x27272a))
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
+        let switch_track = if is_active {
+            div()
+                .flex_shrink_0()
+                .w(px(36.0))
+                .h(px(20.0))
+                .px_0p5()
+                .rounded_full()
+                .bg(rgb(0x16a34a))
+                .flex()
+                .items_center()
+                .justify_end()
+                .child(div().w(px(14.0)).h(px(14.0)).rounded_full().bg(rgb(0xffffff)))
+        } else {
+            div()
+                .flex_shrink_0()
+                .w(px(36.0))
+                .h(px(20.0))
+                .px_0p5()
+                .rounded_full()
+                .bg(rgb(0x3f3f46))
+                .flex()
+                .items_center()
+                .justify_start()
+                .child(div().w(px(14.0)).h(px(14.0)).rounded_full().bg(rgb(0xd4d4d8)))
+        };
+
+        let body_row = match socks_addr {
+            Some(addr) => {
+                let value = format!("socks5h://{}", addr);
+                let val_for_click = value.clone();
                 div()
-                    .text_xs()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(rgb(0xa1a1aa))
-                    .child(title.to_string()),
-            )
-            .child(
-                div()
+                    .w_full()
+                    .min_w(px(0.0))
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .p_2()
-                    .rounded_md()
+                    .px_3()
+                    .py_2()
+                    .rounded_lg()
                     .bg(rgb(0x09090b))
+                    .border_1()
+                    .border_color(rgb(0x27272a))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .font_family(mono_font_name())
                             .text_xs()
                             .font_weight(gpui::FontWeight::BOLD)
                             .text_color(rgb(0x38bdf8))
@@ -1231,6 +2629,8 @@ impl DashboardView {
                     .child(
                         div()
                             .id("copy-socks")
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .px_2p5()
                             .py_1()
                             .rounded_md()
@@ -1244,8 +2644,83 @@ impl DashboardView {
                                 view.copy_text("socks", val_for_click.clone(), cx);
                             }))
                             .child(btn_label),
+                    )
+            }
+            None => div()
+                .w_full()
+                .min_w(px(0.0))
+                .px_3()
+                .py_2()
+                .rounded_lg()
+                .bg(rgb(0x09090b))
+                .border_1()
+                .border_color(rgb(0x27272a))
+                .child(
+                    div()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_xs()
+                        .text_color(rgb(0x71717a))
+                        .child("Túnel detenido — activa el interruptor para enrutar tráfico TCP"),
+                ),
+        };
+
+        div()
+            .w_full()
+            .min_w(px(0.0))
+            .p_4()
+            .rounded_xl()
+            .bg(rgb(0x18181b))
+            .border_1()
+            .border_color(rgb(0x27272a))
+            .flex()
+            .flex_col()
+            .gap_2p5()
+            .child(
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xf4f4f5))
+                            .child(title.to_string()),
+                    )
+                    .child(
+                        div()
+                            .id("toggle-socks-switch")
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.toggle_socks_tunnel(client_id, cx);
+                            }))
+                            .child(
+                                div()
+                                    .whitespace_nowrap()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(if is_active {
+                                        rgb(0x34d399)
+                                    } else {
+                                        rgb(0x71717a)
+                                    })
+                                    .child(if is_active { "Activo" } else { "Apagado" }),
+                            )
+                            .child(switch_track),
                     ),
             )
+            .child(body_row)
     }
 
     fn webdav_card(
@@ -1277,29 +2752,46 @@ impl DashboardView {
         let val_for_copy = value.clone();
 
         div()
-            .flex_1()
-            .p_3()
-            .rounded_lg()
+            .w_full()
+            .min_w(px(0.0))
+            .p_4()
+            .rounded_xl()
             .bg(rgb(0x18181b))
             .border_1()
             .border_color(rgb(0x27272a))
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_2p5()
             .child(
                 div()
+                    .w_full()
+                    .min_w(px(0.0))
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap_2()
                     .child(
                         div()
-                            .text_xs()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_sm()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xa1a1aa))
-                            .child("Unidad de Archivos (IDE)"),
+                            .text_color(rgb(0xf4f4f5))
+                            .child("Unidad de Archivos (WebDAV / IDE)"),
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_full()
+                            .bg(if is_mounted {
+                                rgb(0x064e3b)
+                            } else {
+                                rgb(0x27272a)
+                            })
                             .text_xs()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(if is_mounted {
@@ -1308,22 +2800,31 @@ impl DashboardView {
                                 rgb(0x71717a)
                             })
                             .child(match &mounted_target {
-                                Some(t) => format!("Activa en {}", t),
+                                Some(t) => format!("Montada en {}", t),
                                 None => "Sin montar".to_string(),
                             }),
                     ),
             )
             .child(
                 div()
+                    .w_full()
+                    .min_w(px(0.0))
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .p_2()
-                    .rounded_md()
+                    .px_3()
+                    .py_2()
+                    .rounded_lg()
                     .bg(rgb(0x09090b))
+                    .border_1()
+                    .border_color(rgb(0x27272a))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .font_family(mono_font_name())
                             .text_xs()
                             .font_weight(gpui::FontWeight::BOLD)
                             .text_color(rgb(0x38bdf8))
@@ -1331,12 +2832,15 @@ impl DashboardView {
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
                             .gap_1p5()
                             .child(
                                 div()
                                     .id("mount-webdav")
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .px_2p5()
                                     .py_1()
                                     .rounded_md()
@@ -1354,6 +2858,8 @@ impl DashboardView {
                             .child(
                                 div()
                                     .id("copy-webdav")
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .px_2p5()
                                     .py_1()
                                     .rounded_md()
@@ -1377,14 +2883,18 @@ impl DashboardView {
         id: &'static str,
         label: &str,
         color: gpui::Rgba,
+        hover_color: gpui::Rgba,
         on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
     ) -> AnyElement {
         div()
             .id(id)
+            .flex_shrink_0()
+            .whitespace_nowrap()
             .px_3p5()
             .py_2()
-            .rounded_md()
+            .rounded_lg()
             .bg(color)
+            .hover(move |s| s.bg(hover_color))
             .cursor_pointer()
             .font_weight(gpui::FontWeight::SEMIBOLD)
             .text_xs()
@@ -1399,6 +2909,7 @@ impl Render for DashboardView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .size_full()
+            .overflow_hidden()
             .font_family(system_font_name())
             .text_color(rgb(0xffffff))
             .flex()
@@ -1433,16 +2944,24 @@ fn main() -> Result<()> {
                         UiCommand::StartVirtualCamera(id) => {
                             if let Some(session) = cmd_registry.get(&id) {
                                 let conn = session.conn.clone();
+                                let reg = cmd_registry.clone();
                                 tokio::spawn(async move {
                                     let _ = stream_server_camera(conn).await;
+                                    if let Some(mut entry) = reg.get_mut(&id) {
+                                        entry.cam_active = false;
+                                    }
                                 });
                             }
                         }
                         UiCommand::StartVirtualMic(id) => {
                             if let Some(session) = cmd_registry.get(&id) {
                                 let conn = session.conn.clone();
+                                let reg = cmd_registry.clone();
                                 tokio::spawn(async move {
                                     let _ = stream_server_microphone(conn).await;
+                                    if let Some(mut entry) = reg.get_mut(&id) {
+                                        entry.mic_active = false;
+                                    }
                                 });
                             }
                         }
@@ -1462,10 +2981,14 @@ fn main() -> Result<()> {
     });
 
     gpui_platform::application().run(move |cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(1060.0), px(520.0)), cx);
+        let bounds = Bounds::centered(None, size(px(1160.0), px(680.0)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Remote Bridge Server".into()),
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
             |_, cx| cx.new(|cx| DashboardView::new(registry, cmd_tx, tokio_handle, cx)),
@@ -1493,9 +3016,7 @@ async fn handle_client_session(conn: Connection, registry: ClientRegistry) -> Re
     send.write_all(&ack).await?;
     send.finish()?;
 
-    let socks_listener = TcpListener::bind("127.0.0.1:0").await?;
     let webdav_listener = TcpListener::bind("127.0.0.1:0").await?;
-    let socks_addr = socks_listener.local_addr()?;
     let webdav_addr = webdav_listener.local_addr()?;
 
     registry.insert(
@@ -1503,7 +3024,9 @@ async fn handle_client_session(conn: Connection, registry: ClientRegistry) -> Re
         ClientSession {
             info: client_info,
             conn: conn.clone(),
-            socks_addr,
+            socks_addr: None,
+            last_socks_addr: None,
+            socks_shutdown: None,
             webdav_addr,
             mounted_target: None,
             rtt_ms: conn.rtt().as_millis(),
@@ -1522,16 +3045,6 @@ async fn handle_client_session(conn: Connection, registry: ClientRegistry) -> Re
             } else {
                 break;
             }
-        }
-    });
-
-    let conn_socks = conn.clone();
-    let socks_task = tokio::spawn(async move {
-        while let Ok((socket, _)) = socks_listener.accept().await {
-            let c = conn_socks.clone();
-            tokio::spawn(async move {
-                let _ = handle_socks5_client(socket, c).await;
-            });
         }
     });
 
@@ -1555,10 +3068,12 @@ async fn handle_client_session(conn: Connection, registry: ClientRegistry) -> Re
 
     let _ = conn.closed().await;
     rtt_task.abort();
-    socks_task.abort();
     dav_task.abort();
 
     if let Some((_, session)) = registry.remove(&client_id) {
+        if let Some(stop_tx) = session.socks_shutdown {
+            let _ = stop_tx.send(true);
+        }
         if let Some(target) = session.mounted_target {
             tokio::task::spawn_blocking(move || {
                 let _ = unmount_webdav_os(&target);
@@ -1569,70 +3084,126 @@ async fn handle_client_session(conn: Connection, registry: ClientRegistry) -> Re
     Ok(())
 }
 
-async fn handle_socks5_client(mut socket: TcpStream, conn: Connection) -> Result<()> {
-    let mut header = [0u8; 2];
-    socket.read_exact(&mut header).await?;
-    if header[0] != 0x05 {
-        anyhow::bail!("Versión SOCKS no soportada");
-    }
-    let nmethods = header[1] as usize;
-    let mut methods = vec![0u8; nmethods];
-    socket.read_exact(&mut methods).await?;
-    socket.write_all(&[0x05, 0x00]).await?;
+fn bind_socks5_listener(preferred_addr: Option<SocketAddr>) -> Result<(std::net::TcpListener, SocketAddr)> {
+    let std_listener = match preferred_addr.and_then(|addr| std::net::TcpListener::bind(addr).ok()) {
+        Some(listener) => listener,
+        None => std::net::TcpListener::bind("127.0.0.1:0")?,
+    };
+    std_listener.set_nonblocking(true)?;
+    let addr = std_listener.local_addr()?;
+    Ok((std_listener, addr))
+}
 
-    let mut req_head = [0u8; 4];
-    socket.read_exact(&mut req_head).await?;
-    if req_head[1] != 0x01 {
-        socket
-            .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-            .await?;
-        anyhow::bail!("Comando SOCKS5 no soportado");
+fn start_socks5_tunnel(
+    tokio_handle: &tokio::runtime::Handle,
+    conn: Connection,
+    preferred_addr: Option<SocketAddr>,
+) -> Result<(SocketAddr, watch::Sender<bool>)> {
+    let (std_listener, addr) = bind_socks5_listener(preferred_addr)?;
+    let (stop_tx, mut stop_rx) = watch::channel(false);
+
+    let _guard = tokio_handle.enter();
+    let socks_listener = TcpListener::from_std(std_listener)?;
+    tokio_handle.spawn(async move {
+        loop {
+            let accept_res = tokio::select! {
+                res = socks_listener.accept() => res,
+                _ = stop_rx.changed() => break,
+                _ = conn.closed() => break,
+            };
+            let Ok((socket, _)) = accept_res else {
+                break;
+            };
+            let c = conn.clone();
+            let conn_stop = stop_rx.clone();
+            tokio::spawn(async move {
+                let _ = handle_socks5_client(socket, c, conn_stop).await;
+            });
+        }
+    });
+
+    Ok((addr, stop_tx))
+}
+
+async fn handle_socks5_client(
+    mut socket: TcpStream,
+    conn: Connection,
+    mut stop_rx: watch::Receiver<bool>,
+) -> Result<()> {
+    if *stop_rx.borrow() {
+        return Ok(());
     }
 
-    let host = match req_head[3] {
-        0x01 => {
-            let mut ip = [0u8; 4];
-            socket.read_exact(&mut ip).await?;
-            std::net::Ipv4Addr::from(ip).to_string()
+    let run = async {
+        let mut header = [0u8; 2];
+        socket.read_exact(&mut header).await?;
+        if header[0] != 0x05 {
+            anyhow::bail!("Versión SOCKS no soportada");
         }
-        0x03 => {
-            let mut len = [0u8; 1];
-            socket.read_exact(&mut len).await?;
-            let mut domain = vec![0u8; len[0] as usize];
-            socket.read_exact(&mut domain).await?;
-            String::from_utf8(domain)?
+        let nmethods = header[1] as usize;
+        let mut methods = vec![0u8; nmethods];
+        socket.read_exact(&mut methods).await?;
+        socket.write_all(&[0x05, 0x00]).await?;
+
+        let mut req_head = [0u8; 4];
+        socket.read_exact(&mut req_head).await?;
+        if req_head[1] != 0x01 {
+            socket
+                .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await?;
+            anyhow::bail!("Comando SOCKS5 no soportado");
         }
-        0x04 => {
-            let mut ip = [0u8; 16];
-            socket.read_exact(&mut ip).await?;
-            std::net::Ipv6Addr::from(ip).to_string()
+
+        let host = match req_head[3] {
+            0x01 => {
+                let mut ip = [0u8; 4];
+                socket.read_exact(&mut ip).await?;
+                std::net::Ipv4Addr::from(ip).to_string()
+            }
+            0x03 => {
+                let mut len = [0u8; 1];
+                socket.read_exact(&mut len).await?;
+                let mut domain = vec![0u8; len[0] as usize];
+                socket.read_exact(&mut domain).await?;
+                String::from_utf8(domain)?
+            }
+            0x04 => {
+                let mut ip = [0u8; 16];
+                socket.read_exact(&mut ip).await?;
+                std::net::Ipv6Addr::from(ip).to_string()
+            }
+            _ => anyhow::bail!("Tipo de dirección inválido"),
+        };
+
+        let mut port_buf = [0u8; 2];
+        socket.read_exact(&mut port_buf).await?;
+        let port = u16::from_be_bytes(port_buf);
+
+        let (mut send, mut recv) = conn.open_bi().await?;
+        send_stream_header(&mut send, &StreamRequest::SocksConnect { host, port }).await?;
+
+        let mut status = [0u8; 1];
+        recv.read_exact(&mut status).await?;
+
+        if status[0] == 0x00 {
+            socket
+                .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await?;
+            let mut quic_stream = tokio::io::join(recv, send);
+            let _ = tokio::io::copy_bidirectional(&mut socket, &mut quic_stream).await;
+        } else {
+            socket
+                .write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await?;
         }
-        _ => anyhow::bail!("Tipo de dirección inválido"),
+
+        Ok::<(), anyhow::Error>(())
     };
 
-    let mut port_buf = [0u8; 2];
-    socket.read_exact(&mut port_buf).await?;
-    let port = u16::from_be_bytes(port_buf);
-
-    let (mut send, mut recv) = conn.open_bi().await?;
-    send_stream_header(&mut send, &StreamRequest::SocksConnect { host, port }).await?;
-
-    let mut status = [0u8; 1];
-    recv.read_exact(&mut status).await?;
-
-    if status[0] == 0x00 {
-        socket
-            .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-            .await?;
-        let mut quic_stream = tokio::io::join(recv, send);
-        let _ = tokio::io::copy_bidirectional(&mut socket, &mut quic_stream).await;
-    } else {
-        socket
-            .write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-            .await?;
+    tokio::select! {
+        res = run => res,
+        _ = stop_rx.changed() => Ok(()),
     }
-
-    Ok(())
 }
 
 async fn stream_server_camera(conn: Connection) -> Result<()> {
@@ -1640,8 +3211,10 @@ async fn stream_server_camera(conn: Connection) -> Result<()> {
     send_stream_header(&mut send, &StreamRequest::VirtualCamera).await?;
 
     let (tx, mut rx) = tokio::sync::mpsc::channel::<CameraPacket>(2);
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let thread_stop = stop_flag.clone();
 
-    std::thread::spawn(move || {
+    let cam_thread = std::thread::spawn(move || {
         let index = CameraIndex::Index(0);
         let requested =
             RequestedFormat::new::<RgbFormat>(RequestedFormatType::AbsoluteHighestResolution);
@@ -1657,7 +3230,7 @@ async fn stream_server_camera(conn: Connection) -> Result<()> {
             return;
         }
 
-        loop {
+        while !thread_stop.load(Ordering::Acquire) {
             if let Ok(frame) = camera.frame() {
                 if let Ok(decoded) = frame.decode_image::<RgbFormat>() {
                     let resized = image::imageops::resize(
@@ -1671,20 +3244,40 @@ async fn stream_server_camera(conn: Connection) -> Result<()> {
                         height: 480,
                         rgb_data: resized.into_raw(),
                     };
-                    let _ = tx.try_send(pkt);
+                    if matches!(
+                        tx.try_send(pkt),
+                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_))
+                    ) {
+                        break;
+                    }
                 }
             }
             std::thread::sleep(Duration::from_millis(33));
         }
     });
 
-    while let Some(pkt) = rx.recv().await {
+    loop {
+        let pkt = tokio::select! {
+            pkt = rx.recv() => match pkt {
+                Some(p) => p,
+                None => break,
+            },
+            _ = conn.closed() => break,
+        };
         let encoded = bincode::serialize(&pkt)?;
         let len = (encoded.len() as u32).to_be_bytes();
         if send.write_all(&len).await.is_err() || send.write_all(&encoded).await.is_err() {
             break;
         }
     }
+
+    stop_flag.store(true, Ordering::Release);
+    drop(rx);
+    let _ = send.finish();
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = cam_thread.join();
+    })
+    .await;
     Ok(())
 }
 
@@ -1693,8 +3286,10 @@ async fn stream_server_microphone(conn: Connection) -> Result<()> {
     send_stream_header(&mut send, &StreamRequest::VirtualMicrophone).await?;
 
     let (tx, mut rx) = tokio::sync::mpsc::channel::<AudioPacket>(10);
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let thread_stop = stop_flag.clone();
 
-    std::thread::spawn(move || {
+    let mic_thread = std::thread::spawn(move || {
         let host = cpal::default_host();
         let device = match host.default_input_device() {
             Some(d) => d,
@@ -1706,31 +3301,64 @@ async fn stream_server_microphone(conn: Connection) -> Result<()> {
             buffer_size: cpal::BufferSize::Default,
         };
 
-        let stream = device
-            .build_input_stream(
-                &config,
-                move |data: &[f32], _: &cpal::InputCallbackInfo| {
-                    let _ = tx.try_send(AudioPacket {
+        let cb_stop = thread_stop.clone();
+        let stream = match device.build_input_stream(
+            &config,
+            move |data: &[f32], _: &cpal::InputCallbackInfo| {
+                if matches!(
+                    tx.try_send(AudioPacket {
                         sample_rate: 48000,
                         samples: data.to_vec(),
-                    });
-                },
-                |err| eprintln!("Error micrófono servidor: {}", err),
-                None,
-            )
-            .unwrap();
+                    }),
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_))
+                ) {
+                    cb_stop.store(true, Ordering::Release);
+                }
+            },
+            |err| eprintln!("Error micrófono servidor: {}", err),
+            None,
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("No se pudo iniciar micrófono en servidor: {}", e);
+                return;
+            }
+        };
 
-        stream.play().unwrap();
-        std::thread::park();
+        if let Err(e) = stream.play() {
+            eprintln!("No se pudo reproducir stream de micrófono: {}", e);
+            return;
+        }
+
+        while !thread_stop.load(Ordering::Acquire) {
+            std::thread::park_timeout(Duration::from_millis(200));
+        }
+        drop(stream);
     });
 
-    while let Some(pkt) = rx.recv().await {
+    loop {
+        let pkt = tokio::select! {
+            pkt = rx.recv() => match pkt {
+                Some(p) => p,
+                None => break,
+            },
+            _ = conn.closed() => break,
+        };
         let encoded = bincode::serialize(&pkt)?;
         let len = (encoded.len() as u32).to_be_bytes();
         if send.write_all(&len).await.is_err() || send.write_all(&encoded).await.is_err() {
             break;
         }
     }
+
+    stop_flag.store(true, Ordering::Release);
+    mic_thread.thread().unpark();
+    drop(rx);
+    let _ = send.finish();
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = mic_thread.join();
+    })
+    .await;
     Ok(())
 }
 
@@ -1778,4 +3406,25 @@ fn configure_server() -> Result<ServerConfig> {
     server_config.transport_config(Arc::new(transport));
 
     Ok(server_config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_ansi_csi_and_osc_sequences() {
+        let raw = "\x1b[32mOK\x1b[0m \x1b]0;Title\x07hello\r\n";
+        assert_eq!(strip_ansi_codes(raw), "OK hello\n");
+    }
+
+    #[test]
+    fn terminal_buffer_bounds_scrollback() {
+        let mut buf = TerminalBuffer::new();
+        for i in 0..(MAX_TERMINAL_LINES + 250) {
+            buf.push_chunk(TermLineKind::Stdout, &format!("line {}\n", i));
+        }
+        assert_eq!(buf.lines.len(), MAX_TERMINAL_LINES);
+        assert!(buf.lines.back().unwrap().text.contains(&format!("{}", MAX_TERMINAL_LINES + 249)));
+    }
 }

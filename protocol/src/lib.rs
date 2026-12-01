@@ -23,6 +23,21 @@ pub enum StreamRequest {
     RemoteDesktop,
     VirtualCamera,
     VirtualMicrophone,
+    Terminal,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub enum TerminalInput {
+    Command(String),
+    Interrupt,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub enum TerminalOutput {
+    Ready { shell: String, cwd: String },
+    Stdout(String),
+    Stderr(String),
+    Exited(Option<i32>),
 }
 
 #[derive(Serialize, Deserialize, Debug)]

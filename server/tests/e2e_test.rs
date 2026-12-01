@@ -8,7 +8,7 @@ use hyper_util::{
 };
 use protocol::{
     AudioPacket, CameraPacket, ClientInfo, ControlMessage, InputEvent, MouseBtn, SpecialKey,
-    StreamRequest, VideoFrame,
+    StreamRequest, TerminalInput, TerminalOutput, VideoFrame,
 };
 use quinn::{ClientConfig, Connection, Endpoint, ServerConfig};
 use std::{convert::Infallible, net::SocketAddr, sync::Arc, time::Duration};
@@ -262,6 +262,31 @@ async fn spawn_test_client(
                             }
                         }
                     }
+                    StreamRequest::Terminal => {
+                        let ready = bincode::serialize(&TerminalOutput::Ready {
+                            shell: "test-sh".to_string(),
+                            cwd: "/workspace".to_string(),
+                        })
+                        .unwrap();
+                        let _ = s.write_all(&(ready.len() as u32).to_be_bytes()).await;
+                        let _ = s.write_all(&ready).await;
+
+                        let mut l = [0u8; 4];
+                        if r.read_exact(&mut l).await.is_ok() {
+                            let mut b = vec![0u8; u32::from_be_bytes(l) as usize];
+                            if r.read_exact(&mut b).await.is_ok() {
+                                if let Ok(TerminalInput::Command(cmd)) = bincode::deserialize(&b) {
+                                    let out = bincode::serialize(&TerminalOutput::Stdout(format!(
+                                        "EXEC:{}\n",
+                                        cmd
+                                    )))
+                                    .unwrap();
+                                    let _ = s.write_all(&(out.len() as u32).to_be_bytes()).await;
+                                    let _ = s.write_all(&out).await;
+                                }
+                            }
+                        }
+                    }
                     _ => {}
                 }
             });
@@ -471,6 +496,33 @@ async fn test_e2e_full_platform_workflow() -> Result<()> {
 
     let received_mic = mic_rx.recv().await.unwrap();
     assert_eq!(received_mic.samples, vec![0.25, -0.25, 0.5]);
+
+    // 5. Test Terminal Remota
+    let (mut term_send, mut term_recv) = conn1.open_bi().await?;
+    let term_hdr = bincode::serialize(&StreamRequest::Terminal)?;
+    term_send
+        .write_all(&(term_hdr.len() as u32).to_be_bytes())
+        .await?;
+    term_send.write_all(&term_hdr).await?;
+
+    let mut t_len = [0u8; 4];
+    term_recv.read_exact(&mut t_len).await?;
+    let mut t_buf = vec![0u8; u32::from_be_bytes(t_len) as usize];
+    term_recv.read_exact(&mut t_buf).await?;
+    let ready_msg: TerminalOutput = bincode::deserialize(&t_buf)?;
+    assert!(matches!(ready_msg, TerminalOutput::Ready { .. }));
+
+    let cmd_pkt = bincode::serialize(&TerminalInput::Command("whoami".to_string()))?;
+    term_send
+        .write_all(&(cmd_pkt.len() as u32).to_be_bytes())
+        .await?;
+    term_send.write_all(&cmd_pkt).await?;
+
+    term_recv.read_exact(&mut t_len).await?;
+    let mut out_buf = vec![0u8; u32::from_be_bytes(t_len) as usize];
+    term_recv.read_exact(&mut out_buf).await?;
+    let out_msg: TerminalOutput = bincode::deserialize(&out_buf)?;
+    assert!(matches!(out_msg, TerminalOutput::Stdout(s) if s == "EXEC:whoami\n"));
 
     Ok(())
 }
