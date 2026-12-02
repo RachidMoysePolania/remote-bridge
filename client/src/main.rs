@@ -123,7 +123,11 @@ fn main() -> Result<()> {
             }
 
             if cfg.daemon {
-                let _ = autostart::prepare_log_file();
+                if cfg.launched_from_app_bundle {
+                    autostart::redirect_stdio_to_log();
+                } else {
+                    let _ = autostart::prepare_log_file();
+                }
                 autostart::record_current_pid();
             }
 

@@ -174,7 +174,7 @@ client.exe 192.168.1.50:4433 C:\Users\you\Projects
 | OS | Login Startup Registration | Log File |
 | :--- | :--- | :--- |
 | **Windows** | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (`RemoteBridgeClient`) | `%LOCALAPPDATA%\RemoteBridge\client.log` |
-| **macOS** | `~/Library/LaunchAgents/com.remotebridge.client.plist` (`RunAtLoad` + `KeepAlive`, Aqua session) | `~/Library/Logs/RemoteBridgeClient.log` |
+| **macOS** | Installs signed `~/Applications/RemoteBridgeClient.app` (`LSUIElement=true`, `NSLocalNetworkUsageDescription`) launched via `~/Library/LaunchAgents/com.remotebridge.client.plist` (`/usr/bin/open -g`) | `~/Library/Logs/RemoteBridgeClient.log` |
 | **Linux** | `~/.config/autostart/remote-bridge-client.desktop` | `~/.local/share/remote-bridge/client.log` |
 
 *(Background log files are automatically truncated on startup if they exceed 5 MB.)*
