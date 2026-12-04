@@ -24,12 +24,13 @@ Clients connect outbound to the server over **QUIC (`UDP :4433`)** with embedded
 ┌───────────────────────────────────────────────┐                 ┌────────────────────────────────────────────────┐
 │                Server PC (GPUI)               │                 │          Client Machine (Background)           │
 │                                               │                 │                                                │
-│  • Dashboard UI (multi-client + live RTT)     │   QUIC / TLS    │  • Runs at login & in background by default    │
-│  • Remote Desktop Viewer (GPU accelerated)    │ ◄─────────────► │  • Screen capture (xcap) + input (enigo)       │
-│  • Remote Terminal Window                     │    UDP :4433    │  • Persistent shell (PowerShell / zsh / bash)  │
-│  • TCP / SOCKS5 Tunnel (ON/OFF switch)        │                 │  • Outbound TCP proxy (client VPN / Zscaler)   │
-│  • Native WebDAV Drive Mount (IDE access)     │                 │  • Embedded streaming WebDAV server            │
-│  • Server Webcam & Mic capture                │                 │  • Virtual Mic / Camera passthrough            │
+│  • Dashboard UI (auth approval, live RTT)     │   QUIC / TLS    │  • Runs at login & in background by default    │
+│  • Live Client Telemetry (CPU/RAM/Disk/Batt)  │ ◄─────────────► │  • Screen capture (xcap) + input (enigo)       │
+│  • Remote Desktop (GPU + multi-monitor)       │    UDP :4433    │  • Persistent shell (PowerShell / zsh / bash)  │
+│  • Remote Terminal + Power Controls           │                 │  • Outbound TCP proxy & Local Port Forwarding  │
+│  • TCP / SOCKS5 Tunnel (ON/OFF switch)        │                 │  • Embedded WebDAV + Direct QUIC File Upload   │
+│  • Port Forwarding + Direct QUIC Upload       │                 │  • Bidirectional OS Clipboard Sync             │
+│  • Bidirectional Clipboard + Cam/Mic          │                 │  • Virtual Mic / Camera passthrough            │
 └───────────────────────────────────────────────┘                 └────────────────────────────────────────────────┘
 ```
 
@@ -39,13 +40,16 @@ Clients connect outbound to the server over **QUIC (`UDP :4433`)** with embedded
 
 | Feature | Description |
 | :--- | :--- |
-| **Remote Desktop** | Dedicated GPU-accelerated GPUI viewer streaming up to 1080p at ~30 FPS (JPEG) with mouse move/click/scroll, keyboard & modifier combos, OS-aware shortcuts (`Cmd` on macOS, `Ctrl` on Windows/Linux), server clipboard paste, and Fit/Fill scaling modes. |
-| **Remote Terminal** | Interactive shell window opened directly from the server dashboard. Spawns PowerShell on Windows or `$SHELL`/`zsh`/`bash`/`sh` on macOS & Linux inside the client's shared folder, with live color-coded stdout/stderr, ANSI stripping, command history (`↑`/`↓`), `Ctrl+C` interrupt, clipboard paste/copy, and a bounded 2,000-line scrollback buffer. |
-| **TCP / SOCKS5 Tunnel Switch** | Per-client **ON/OFF toggle switch** that starts or stops a local `socks5h://127.0.0.1:<port>` proxy on the server to route TCP traffic through the client's network (ideal for accessing corporate VPN / Zscaler resources). Turning it OFF immediately closes the listener and drops active tunneled streams. |
-| **WebDAV Workspace Mounting** | Exposes a folder on the client via an embedded streaming WebDAV server and mounts it directly on the server OS (`net use Z:` on Windows, `mount_webdav` on macOS, `gio mount` on Linux) so you can open remote projects in your local IDE. |
-| **Virtual Peripherals** | Stream the server's webcam (`nokhwa`) and microphone (`cpal`) to the client (routing audio to virtual audio devices like VB-Cable / BlackHole, and video to `/dev/video10` on Linux). |
-| **Run-at-Login & Background Client** | Running the client automatically registers OS login startup (Windows `HKCU\...\Run` with hidden console, macOS `LaunchAgent`, Linux XDG `.desktop` autostart) and runs silently in the background with automatic reconnection and sleep prevention (`keepawake`). |
-| **Multi-Client Dashboard** | Manage multiple connected clients simultaneously with live RTT latency quality indicators and per-feature status badges. |
+| **Client Authentication & Approval** | The server generates a persistent pairing token (`RB-XXXX-XXXX-XXXX`, configurable via `REMOTE_BRIDGE_TOKEN`). Clients passing `--token <TOKEN>` are approved automatically; unknown clients appear in a **Solicitudes Pendientes** section in the server sidebar with **Aprobar** / **Rechazar** controls, persistent UUID allowlist (`approved_clients.txt`), and a one-click **Revocar** button. |
+| **Remote Desktop** | Dedicated GPU-accelerated GPUI viewer with SIMD direct-to-BGRA decoding (`zune-jpeg`), frame deduplication, multi-monitor switching, quality presets (`Alta` / `Media` / `Rápida`), live FPS & KB/s telemetry, `F11` fullscreen, mouse/keyboard/scroll, OS-aware shortcuts, clipboard paste, and Fit/Fill scaling. |
+| **Remote Terminal** | Interactive shell window opened directly from the server dashboard. Spawns PowerShell on Windows or `$SHELL`/`zsh`/`bash`/`sh` on macOS & Linux inside the client's shared folder, with live color-coded stdout/stderr, ANSI stripping, full cursor editing (`←`/`→`/`Home`/`End`/`Delete`), command history (`↑`/`↓`), `Ctrl+C` interrupt, click-to-copy lines, and a bounded 2,000-line scrollback buffer. |
+| **TCP / SOCKS5 Tunnel Switch** | Per-client **ON/OFF toggle switch** that starts or stops a local `socks5h://127.0.0.1:<port>` proxy (reusing the same port on re-enable) to route TCP traffic through the client's network (ideal for corporate VPN / Zscaler resources). Turning it OFF immediately closes the listener and drops active tunneled streams. |
+| **Local TCP Port Forwarding** | Expose services running on the client's `localhost` (quick presets `:3000`, `:5173`, `:8000`, `:8080`, `:5432`, `:6379`) directly on the server's `127.0.0.1` with one-click **Abrir**, **Copiar**, and **Detener** buttons — ideal for previewing remote dev servers or connecting to remote databases. |
+| **WebDAV Mount & Direct QUIC Upload** | Mount the client's shared folder natively (`net use Z:` on Windows, `mount_webdav` on macOS, `gio mount` on Linux) with an **Abrir Carpeta** shortcut, or use **Enviar Archivo** to stream arbitrarily large files directly over QUIC (64 KB chunks with live `%` progress), bypassing Windows WebDAV's 50 MB file-size limit. |
+| **Bidirectional Clipboard Sync** | Per-client **ON/OFF switch** that continuously syncs text clipboards between server and client (`CF_UNICODETEXT` on Windows, `pbcopy`/`pbpaste` on macOS, `wl-copy`/`xclip` on Linux) with FNV-1a hash deduplication to prevent echo loops. |
+| **Live Telemetry & Power Controls** | Real-time client **CPU %, RAM, free Disk space, and Battery % / charging status** updated every 3 seconds in the client header, plus one-click **Bloquear Pantalla**, **Despertar Pantalla**, and 2-click confirmed **Suspender Equipo** actions. |
+| **Virtual Peripherals** | Stream the server's webcam (`nokhwa`) and microphone (`cpal`) to the client with clean hardware/thread shutdown when toggled OFF. |
+| **Run-at-Login & Background Client** | Running the client automatically registers OS login startup (Windows `HKCU\...\Run` with hidden console, signed macOS `~/Applications/RemoteBridgeClient.app` + `LaunchAgent`, Linux XDG `.desktop` autostart) and runs silently in the background with automatic reconnection and connected-only sleep prevention (`keepawake`). |
 
 ---
 
@@ -66,13 +70,16 @@ remote-bridge/
 │   ├── examples/
 │   │   ├── gen_certs.rs             # Generates self-signed TLS cert & private key
 │   │   └── gen_icons.rs             # Regenerates assets/icon.ico & icon.png from icon.svg
-│   ├── src/main.rs                  # GPUI dashboard, RDP, Terminal, SOCKS5, WebDAV mount, QUIC server
+│   ├── src/
+│   │   ├── main.rs                  # GPUI dashboard, RDP, Terminal, SOCKS5, Port Fwd, Upload, Clipboard, Telemetry
+│   │   └── auth.rs                  # Pairing token generation & persistent approved client allowlist
 │   └── tests/e2e_test.rs            # End-to-end integration test suite
 ├── client/
 │   ├── build.rs                     # Embeds assets/icon.ico into client.exe (resource ID 1)
 │   └── src/
 │       ├── main.rs                  # QUIC client, WebDAV, RDP capture/input, Terminal, Audio/Cam
-│       └── autostart.rs             # Cross-platform login autostart, daemonization & PID management
+│       ├── features.rs              # Direct QUIC file upload, bidirectional clipboard, telemetry, power actions
+│       └── autostart.rs             # Cross-platform login autostart, token config, daemonization & PID management
 └── .github/workflows/
     └── build-macos.yml              # GitHub Actions workflow to build macOS ARM64 client binary
 ```
@@ -129,10 +136,13 @@ Launch the server binary on your main PC:
 - Listens on **`0.0.0.0:4433` (UDP)** for incoming QUIC client connections.
 - Make sure UDP port `4433` is allowed through your server firewall (or LAN/Tailscale/ZeroTier).
 - Select any connected client in the left sidebar to:
+  - Copy the **Token de Emparejamiento** (`RB-XXXX-XXXX-XXXX`) or **Approve / Reject** pending client requests in the sidebar (and **Revoke** access anytime).
+  - Monitor live client **CPU, RAM, Disk, and Battery** telemetry in the header.
   - Toggle the **Túnel TCP / Proxy SOCKS5** switch ON/OFF and copy the `socks5h://127.0.0.1:<port>` address.
-  - **Mount / Unmount** the client's WebDAV workspace as a native drive or copy its local HTTP URL.
-  - Open **Escritorio Remoto** (Remote Desktop) or **Terminal Remota** (Remote Shell) in dedicated windows.
-  - Stream your server **Camera** or **Microphone** to the client.
+  - **Mount / Unmount** the client's WebDAV workspace, open the mounted folder, or click **Enviar Archivo** for direct QUIC file upload (no 50 MB WebDAV limit).
+  - Forward remote `localhost` ports (`:3000`, `:5173`, `:8000`, `:8080`, `:5432`, `:6379`) to the server with one-click **Abrir / Copiar / Detener**.
+  - Open **Escritorio Remoto** (Remote Desktop), **Terminal Remota** (Remote Shell), or trigger **Bloquear / Despertar / Suspender**.
+  - Toggle **Portapapeles Bidireccional**, **Cámara**, or **Micrófono**.
 
 ### Running the Client
 
@@ -143,14 +153,14 @@ Launch the server binary on your main PC:
 **Examples:**
 
 ```bash
-# Default: registers run-at-login AND starts silently in the background
-./client 192.168.1.50:4433 /Users/you/Projects
+# Default: registers run-at-login AND starts silently in the background (auto-approved with --token)
+./client --token RB-XXXX-XXXX-XXXX 192.168.1.50:4433 /Users/you/Projects
 
-# Windows example
+# Windows example (or approve interactively from the server sidebar if --token is omitted)
 client.exe 192.168.1.50:4433 C:\Users\you\Projects
 
 # Run in the foreground for debugging (does not modify login startup)
-./client --foreground 192.168.1.50:4433 .
+./client --foreground --token RB-XXXX-XXXX-XXXX 192.168.1.50:4433 .
 
 # Run in the background without registering login startup
 ./client --no-autostart 192.168.1.50:4433 /path/to/folder
@@ -163,7 +173,8 @@ client.exe 192.168.1.50:4433 C:\Users\you\Projects
 
 | Flag | Description |
 | :--- | :--- |
-| *(default)* | Registers run-at-login with the provided server address and folder, stops any previous background instance, and launches silently in the background. |
+| *(default)* | Registers run-at-login with the provided server address, folder, and optional token, stops any previous background instance, and launches silently in the background. |
+| `--token <TOKEN>` | Pairing token shown in the server sidebar (or set `REMOTE_BRIDGE_TOKEN` env var) for automatic client authorization without manual approval. |
 | `-f`, `--foreground` | Runs in the foreground attached to the current terminal without modifying login startup. |
 | `--no-autostart` | Runs in the background without adding or modifying OS login startup entries. |
 | `--uninstall` | Stops the running background client and removes the OS login startup registration. |

@@ -7,8 +7,9 @@ use hyper_util::{
     server::conn::auto::Builder,
 };
 use protocol::{
-    AudioPacket, CameraPacket, ClientInfo, ControlMessage, InputEvent, MouseBtn, SpecialKey,
-    StreamRequest, TerminalInput, TerminalOutput, VideoFrame,
+    AudioPacket, CameraPacket, ClientInfo, ClipboardMessage, ControlMessage, FileUploadAck,
+    InputEvent, MouseBtn, PowerCommand, SpecialKey, StreamRequest, SystemTelemetry, TerminalInput,
+    TerminalOutput, VideoFrame,
 };
 use quinn::{ClientConfig, Connection, Endpoint, ServerConfig};
 use std::{convert::Infallible, net::SocketAddr, sync::Arc, time::Duration};
@@ -60,6 +61,8 @@ async fn spawn_test_server() -> Result<(SocketAddr, TestRegistry)> {
     Ok((server_addr, registry))
 }
 
+const TEST_TOKEN: &str = "RB-TEST-1234-ABCD";
+
 async fn run_server_session(conn: Connection, registry: TestRegistry) -> Result<()> {
     let (mut send, mut recv) = conn.accept_bi().await?;
     let buf = recv.read_to_end(4096).await?;
@@ -67,6 +70,18 @@ async fn run_server_session(conn: Connection, registry: TestRegistry) -> Result<
 
     let client_info = match msg {
         ControlMessage::Register(info) => info,
+        ControlMessage::RegisterWithToken { info, token } => {
+            if token.as_deref() != Some(TEST_TOKEN) {
+                let rej = bincode::serialize(&ControlMessage::Rejected {
+                    reason: "invalid token".to_string(),
+                })?;
+                send.write_all(&rej).await?;
+                send.finish()?;
+                let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+                return Ok(());
+            }
+            info
+        }
         _ => anyhow::bail!("Primer mensaje inválido"),
     };
 
@@ -200,23 +215,30 @@ async fn spawn_test_client(
     let client_id = Uuid::new_v4();
 
     let (mut send, mut recv) = conn.open_bi().await?;
-    let reg_msg = bincode::serialize(&ControlMessage::Register(ClientInfo {
-        id: client_id,
-        hostname: hostname.to_string(),
-        os: "macos".to_string(),
-    }))?;
+    let reg_msg = bincode::serialize(&ControlMessage::RegisterWithToken {
+        info: ClientInfo {
+            id: client_id,
+            hostname: hostname.to_string(),
+            os: "macos".to_string(),
+        },
+        token: Some(TEST_TOKEN.to_string()),
+    })?;
     send.write_all(&reg_msg).await?;
     send.finish()?;
-    let _ = recv.read_to_end(4096).await?;
+    let reg_reply = recv.read_to_end(4096).await?;
+    let reg_ack: ControlMessage = bincode::deserialize(&reg_reply)?;
+    assert!(matches!(reg_ack, ControlMessage::Registered { .. }));
 
     let (input_tx, input_rx) = mpsc::unbounded_channel();
     let (cam_tx, cam_rx) = mpsc::unbounded_channel();
     let (mic_tx, mic_rx) = mpsc::unbounded_channel();
+    let root_dir = workspace_dir.to_path_buf();
 
     let conn_bi = conn.clone();
     tokio::spawn(async move {
         while let Ok((mut s, mut r)) = conn_bi.accept_bi().await {
             let in_tx = input_tx.clone();
+            let dir = root_dir.clone();
             tokio::spawn(async move {
                 let mut len_b = [0u8; 4];
                 r.read_exact(&mut len_b).await.unwrap();
@@ -242,6 +264,8 @@ async fn spawn_test_client(
                         let fake_frame = VideoFrame {
                             width: 800,
                             height: 600,
+                            monitor_index: 0,
+                            monitor_count: 2,
                             jpeg_data: vec![0xFF, 0xD8, 0xFF, 0xD9],
                         };
                         let enc = bincode::serialize(&fake_frame).unwrap();
@@ -286,6 +310,54 @@ async fn spawn_test_client(
                                 }
                             }
                         }
+                    }
+                    StreamRequest::FileUpload { filename, size } => {
+                        let mut data = vec![0u8; size as usize];
+                        r.read_exact(&mut data).await.unwrap();
+                        let dest = dir.join(&filename);
+                        tokio::fs::write(&dest, &data).await.unwrap();
+                        let ack = bincode::serialize(&FileUploadAck::Ok {
+                            saved_path: dest.display().to_string(),
+                            bytes: size,
+                        })
+                        .unwrap();
+                        let _ = s.write_all(&(ack.len() as u32).to_be_bytes()).await;
+                        let _ = s.write_all(&ack).await;
+                        let _ = s.finish();
+                    }
+                    StreamRequest::ClipboardSync => {
+                        let mut l = [0u8; 4];
+                        if r.read_exact(&mut l).await.is_ok() {
+                            let mut b = vec![0u8; u32::from_be_bytes(l) as usize];
+                            if r.read_exact(&mut b).await.is_ok() {
+                                if let Ok(ClipboardMessage::Text(text)) = bincode::deserialize(&b) {
+                                    let reply = bincode::serialize(&ClipboardMessage::Text(
+                                        format!("ECHO:{}", text),
+                                    ))
+                                    .unwrap();
+                                    let _ = s.write_all(&(reply.len() as u32).to_be_bytes()).await;
+                                    let _ = s.write_all(&reply).await;
+                                }
+                            }
+                        }
+                    }
+                    StreamRequest::Telemetry => {
+                        let tel = bincode::serialize(&SystemTelemetry {
+                            cpu_percent: 23.5,
+                            mem_used_mb: 8192,
+                            mem_total_mb: 16384,
+                            disk_free_gb: 120,
+                            disk_total_gb: 500,
+                            battery_percent: Some(88),
+                            charging: Some(true),
+                        })
+                        .unwrap();
+                        let _ = s.write_all(&(tel.len() as u32).to_be_bytes()).await;
+                        let _ = s.write_all(&tel).await;
+                        let _ = s.finish();
+                    }
+                    StreamRequest::PowerAction(PowerCommand::WakeDisplay) => {
+                        let _ = s.finish();
                     }
                     _ => {}
                 }
@@ -468,7 +540,7 @@ async fn test_e2e_full_platform_workflow() -> Result<()> {
     let cam_pkt = bincode::serialize(&CameraPacket {
         width: 640,
         height: 480,
-        rgb_data: vec![255; 640 * 480 * 3],
+        jpeg_data: vec![0xFF, 0xD8, 0xFF, 0xD9],
     })?;
     cam_send
         .write_all(&(cam_pkt.len() as u32).to_be_bytes())
@@ -523,6 +595,87 @@ async fn test_e2e_full_platform_workflow() -> Result<()> {
     term_recv.read_exact(&mut out_buf).await?;
     let out_msg: TerminalOutput = bincode::deserialize(&out_buf)?;
     assert!(matches!(out_msg, TerminalOutput::Stdout(s) if s == "EXEC:whoami\n"));
+
+    // 6. Test Subida Directa de Archivo por QUIC
+    let payload = b"contenido binario grande via QUIC directo 1234567890";
+    let (mut up_send, mut up_recv) = conn1.open_bi().await?;
+    let up_hdr = bincode::serialize(&StreamRequest::FileUpload {
+        filename: "subido.txt".to_string(),
+        size: payload.len() as u64,
+    })?;
+    up_send.write_all(&(up_hdr.len() as u32).to_be_bytes()).await?;
+    up_send.write_all(&up_hdr).await?;
+    up_send.write_all(payload).await?;
+    up_send.finish()?;
+
+    let mut ack_len = [0u8; 4];
+    up_recv.read_exact(&mut ack_len).await?;
+    let mut ack_buf = vec![0u8; u32::from_be_bytes(ack_len) as usize];
+    up_recv.read_exact(&mut ack_buf).await?;
+    let ack: FileUploadAck = bincode::deserialize(&ack_buf)?;
+    assert!(matches!(ack, FileUploadAck::Ok { bytes, .. } if bytes == payload.len() as u64));
+    assert_eq!(std::fs::read(temp_dir_1.path().join("subido.txt"))?, payload);
+
+    // 7. Test Portapapeles Bidireccional
+    let (mut clip_send, mut clip_recv) = conn1.open_bi().await?;
+    let clip_hdr = bincode::serialize(&StreamRequest::ClipboardSync)?;
+    clip_send.write_all(&(clip_hdr.len() as u32).to_be_bytes()).await?;
+    clip_send.write_all(&clip_hdr).await?;
+    let clip_pkt = bincode::serialize(&ClipboardMessage::Text("hola-clip".to_string()))?;
+    clip_send.write_all(&(clip_pkt.len() as u32).to_be_bytes()).await?;
+    clip_send.write_all(&clip_pkt).await?;
+
+    let mut c_len = [0u8; 4];
+    clip_recv.read_exact(&mut c_len).await?;
+    let mut c_buf = vec![0u8; u32::from_be_bytes(c_len) as usize];
+    clip_recv.read_exact(&mut c_buf).await?;
+    let clip_msg: ClipboardMessage = bincode::deserialize(&c_buf)?;
+    assert!(matches!(clip_msg, ClipboardMessage::Text(t) if t == "ECHO:hola-clip"));
+
+    // 8. Test Telemetría del Cliente
+    let (mut tel_send, mut tel_recv) = conn1.open_bi().await?;
+    let tel_hdr = bincode::serialize(&StreamRequest::Telemetry)?;
+    tel_send.write_all(&(tel_hdr.len() as u32).to_be_bytes()).await?;
+    tel_send.write_all(&tel_hdr).await?;
+
+    let mut tel_len = [0u8; 4];
+    tel_recv.read_exact(&mut tel_len).await?;
+    let mut tel_buf = vec![0u8; u32::from_be_bytes(tel_len) as usize];
+    tel_recv.read_exact(&mut tel_buf).await?;
+    let tel: SystemTelemetry = bincode::deserialize(&tel_buf)?;
+    assert_eq!(tel.mem_total_mb, 16384);
+    assert_eq!(tel.battery_percent, Some(88));
+
+    // 9. Test Acción de Energía Remota
+    let (mut pwr_send, _pwr_recv) = conn1.open_bi().await?;
+    let pwr_hdr = bincode::serialize(&StreamRequest::PowerAction(PowerCommand::WakeDisplay))?;
+    pwr_send.write_all(&(pwr_hdr.len() as u32).to_be_bytes()).await?;
+    pwr_send.write_all(&pwr_hdr).await?;
+    pwr_send.finish()?;
+
+    // 10. Test Rechazo de Token Inválido
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(rustls::pki_types::CertificateDer::from(
+        protocol::SERVER_CERT_DER.to_vec(),
+    ))?;
+    let client_config = ClientConfig::with_root_certificates(Arc::new(roots))?;
+    let mut bad_ep = Endpoint::client("127.0.0.1:0".parse()?)?;
+    bad_ep.set_default_client_config(client_config);
+    let bad_conn = bad_ep.connect(server_addr, "localhost")?.await?;
+    let (mut bs, mut br) = bad_conn.open_bi().await?;
+    let bad_reg = bincode::serialize(&ControlMessage::RegisterWithToken {
+        info: ClientInfo {
+            id: Uuid::new_v4(),
+            hostname: "untrusted-host".to_string(),
+            os: "linux".to_string(),
+        },
+        token: Some("WRONG-TOKEN".to_string()),
+    })?;
+    bs.write_all(&bad_reg).await?;
+    bs.finish()?;
+    let bad_reply_buf = br.read_to_end(4096).await?;
+    let bad_reply: ControlMessage = bincode::deserialize(&bad_reply_buf)?;
+    assert!(matches!(bad_reply, ControlMessage::Rejected { .. }));
 
     Ok(())
 }

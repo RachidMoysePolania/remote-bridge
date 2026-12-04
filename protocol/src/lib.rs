@@ -14,6 +14,40 @@ pub struct ClientInfo {
 pub enum ControlMessage {
     Register(ClientInfo),
     Registered { assigned_session: u64 },
+    RegisterWithToken {
+        info: ClientInfo,
+        token: Option<String>,
+    },
+    Rejected { reason: String },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerCommand {
+    LockScreen,
+    WakeDisplay,
+    Sleep,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
+pub struct SystemTelemetry {
+    pub cpu_percent: f32,
+    pub mem_used_mb: u64,
+    pub mem_total_mb: u64,
+    pub disk_free_gb: u64,
+    pub disk_total_gb: u64,
+    pub battery_percent: Option<u8>,
+    pub charging: Option<bool>,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub enum ClipboardMessage {
+    Text(String),
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub enum FileUploadAck {
+    Ok { saved_path: String, bytes: u64 },
+    Err(String),
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -24,6 +58,10 @@ pub enum StreamRequest {
     VirtualCamera,
     VirtualMicrophone,
     Terminal,
+    ClipboardSync,
+    FileUpload { filename: String, size: u64 },
+    Telemetry,
+    PowerAction(PowerCommand),
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -40,10 +78,19 @@ pub enum TerminalOutput {
     Exited(Option<i32>),
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RdpQuality {
+    High,
+    Balanced,
+    Low,
+}
+
 #[derive(Serialize, Deserialize, Debug)]
 pub struct VideoFrame {
     pub width: u32,
     pub height: u32,
+    pub monitor_index: u8,
+    pub monitor_count: u8,
     pub jpeg_data: Vec<u8>,
 }
 
@@ -117,13 +164,15 @@ pub enum InputEvent {
         meta: bool,
         key_char: char,
     },
+    SwitchMonitor(u8),
+    SetQuality(RdpQuality),
 }
 
 #[derive(Serialize, Deserialize, Debug)]
 pub struct CameraPacket {
     pub width: u32,
     pub height: u32,
-    pub rgb_data: Vec<u8>,
+    pub jpeg_data: Vec<u8>,
 }
 
 #[derive(Serialize, Deserialize, Debug)]

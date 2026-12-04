@@ -37,6 +37,7 @@ pub enum CliAction {
 pub struct RunConfig {
     pub server_addr: SocketAddr,
     pub webdav_root: PathBuf,
+    pub auth_token: Option<String>,
     pub daemon: bool,
     pub foreground: bool,
     pub install_autostart: bool,
@@ -47,6 +48,7 @@ pub struct RunConfig {
 pub struct SavedConfig {
     pub server_addr: SocketAddr,
     pub webdav_root: PathBuf,
+    pub auth_token: Option<String>,
 }
 
 pub fn running_inside_macos_app_bundle() -> bool {
@@ -78,11 +80,19 @@ where
     let mut daemon = false;
     let mut foreground = false;
     let mut no_autostart = false;
+    let mut cli_token: Option<String> = None;
     let mut positional = Vec::new();
 
-    for arg in args.into_iter().skip(1) {
+    let mut iter = args.into_iter().skip(1);
+    while let Some(arg) = iter.next() {
         if arg.starts_with("-psn_") {
             // macOS LaunchServices Process Serial Number argument
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--token=") {
+            if !val.trim().is_empty() {
+                cli_token = Some(val.trim().to_string());
+            }
             continue;
         }
         match arg.as_str() {
@@ -91,6 +101,14 @@ where
             "--daemon" => daemon = true,
             "-f" | "--foreground" => foreground = true,
             "--no-autostart" => no_autostart = true,
+            "--token" => {
+                let tok = iter
+                    .next()
+                    .context("La opción --token requiere un valor")?;
+                if !tok.trim().is_empty() {
+                    cli_token = Some(tok.trim().to_string());
+                }
+            }
             other if other.starts_with('-') => {
                 anyhow::bail!(
                     "Opción desconocida: {} (usa --help para ver las opciones)",
@@ -125,11 +143,21 @@ where
     };
     let webdav_root = resolve_clean_path(&raw_root);
 
+    let auth_token = cli_token
+        .or_else(|| {
+            std::env::var("REMOTE_BRIDGE_TOKEN")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| saved.and_then(|c| c.auth_token));
+
     let install_autostart = !daemon && !foreground && !no_autostart;
 
     Ok(CliAction::Run(RunConfig {
         server_addr,
         webdav_root,
+        auth_token,
         daemon,
         foreground,
         install_autostart,
@@ -146,6 +174,7 @@ pub fn print_help() {
          \tRegistra el inicio automático al iniciar sesión y ejecuta el cliente en segundo plano.\n\
          \tEn macOS instala y firma ~/Applications/RemoteBridgeClient.app para compatibilidad con Red Local.\n\n\
          OPCIONES:\n\
+         \t    --token <TOKEN>  Token de emparejamiento del servidor (o variable REMOTE_BRIDGE_TOKEN)\n\
          \t-f, --foreground     Ejecuta en primer plano sin pasar a segundo plano ni modificar el inicio automático\n\
          \t    --no-autostart   No registra/modifica el inicio automático al iniciar sesión\n\
          \t    --uninstall      Detiene el cliente en segundo plano y elimina el inicio automático\n\
@@ -269,16 +298,21 @@ fn config_file_path() -> Result<PathBuf> {
 }
 
 pub fn serialize_saved_config(cfg: &SavedConfig) -> String {
-    format!(
+    let mut out = format!(
         "server_addr={}\nwebdav_root={}\n",
         cfg.server_addr,
         cfg.webdav_root.to_string_lossy()
-    )
+    );
+    if let Some(ref tok) = cfg.auth_token {
+        out.push_str(&format!("auth_token={}\n", tok));
+    }
+    out
 }
 
 pub fn parse_saved_config(content: &str) -> Option<SavedConfig> {
     let mut server_addr: Option<SocketAddr> = None;
     let mut webdav_root: Option<PathBuf> = None;
+    let mut auth_token: Option<String> = None;
     for line in content.lines() {
         let trimmed = line.trim();
         if let Some(val) = trimmed.strip_prefix("server_addr=") {
@@ -287,15 +321,24 @@ pub fn parse_saved_config(content: &str) -> Option<SavedConfig> {
             if !val.trim().is_empty() {
                 webdav_root = Some(PathBuf::from(val.trim()));
             }
+        } else if let Some(val) = trimmed.strip_prefix("auth_token=") {
+            if !val.trim().is_empty() {
+                auth_token = Some(val.trim().to_string());
+            }
         }
     }
     Some(SavedConfig {
         server_addr: server_addr?,
         webdav_root: webdav_root?,
+        auth_token,
     })
 }
 
-fn save_config(server_addr: SocketAddr, webdav_root: &Path) -> Result<()> {
+fn save_config(
+    server_addr: SocketAddr,
+    webdav_root: &Path,
+    auth_token: Option<String>,
+) -> Result<()> {
     let path = config_file_path()?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -303,6 +346,7 @@ fn save_config(server_addr: SocketAddr, webdav_root: &Path) -> Result<()> {
     let content = serialize_saved_config(&SavedConfig {
         server_addr,
         webdav_root: webdav_root.to_path_buf(),
+        auth_token,
     });
     fs::write(path, content)?;
     Ok(())
@@ -312,6 +356,22 @@ fn load_saved_config() -> Option<SavedConfig> {
     let path = config_file_path().ok()?;
     let content = fs::read_to_string(path).ok()?;
     parse_saved_config(&content)
+}
+
+pub fn load_or_create_client_id() -> uuid::Uuid {
+    if let Ok(dir) = app_data_dir() {
+        let id_path = dir.join("client_id.txt");
+        if let Ok(raw) = fs::read_to_string(&id_path) {
+            if let Ok(id) = uuid::Uuid::parse_str(raw.trim()) {
+                return id;
+            }
+        }
+        let id = uuid::Uuid::new_v4();
+        let _ = fs::create_dir_all(&dir);
+        let _ = fs::write(id_path, id.to_string());
+        return id;
+    }
+    uuid::Uuid::new_v4()
 }
 
 pub fn log_file_path() -> Result<PathBuf> {
@@ -448,7 +508,7 @@ fn spawn_detached_daemon(exe: &Path, server_addr: SocketAddr, webdav_root: &Path
 pub fn install_and_launch_background(cfg: &RunConfig) -> Result<()> {
     let exe = resolve_clean_path(&std::env::current_exe()?);
     let log_path = prepare_log_file()?;
-    let _ = save_config(cfg.server_addr, &cfg.webdav_root);
+    let _ = save_config(cfg.server_addr, &cfg.webdav_root, cfg.auth_token.clone());
 
     #[cfg(target_os = "macos")]
     {
@@ -1092,6 +1152,7 @@ mod tests {
         let saved = SavedConfig {
             server_addr: "192.168.1.53:4433".parse().unwrap(),
             webdav_root: PathBuf::from("/Users/dev"),
+            auth_token: Some("secret-123".to_string()),
         };
         let action = parse_cli_args_with_context(
             [
@@ -1109,6 +1170,7 @@ mod tests {
                 assert!(cfg.launched_from_app_bundle);
                 assert!(!cfg.install_autostart);
                 assert_eq!(cfg.server_addr, "192.168.1.53:4433".parse().unwrap());
+                assert_eq!(cfg.auth_token.as_deref(), Some("secret-123"));
             }
             other => panic!("expected Run, got {:?}", other),
         }
@@ -1119,6 +1181,7 @@ mod tests {
         let cfg = SavedConfig {
             server_addr: "192.168.1.53:4433".parse().unwrap(),
             webdav_root: PathBuf::from("/Users/rachidmoyse/My Projects"),
+            auth_token: Some("pair-tok-42".to_string()),
         };
         let raw = serialize_saved_config(&cfg);
         assert_eq!(parse_saved_config(&raw), Some(cfg));
