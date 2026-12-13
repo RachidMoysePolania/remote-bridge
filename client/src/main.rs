@@ -2,6 +2,7 @@
 
 mod autostart;
 mod features;
+mod tls;
 
 use anyhow::Result;
 use autostart::CliAction;
@@ -19,14 +20,17 @@ use hyper_util::{
     server::conn::auto::Builder,
 };
 use image::codecs::jpeg::JpegEncoder;
+use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use protocol::{
-    AudioPacket, CameraPacket, ClientInfo, ControlMessage, InputEvent, MouseBtn, RdpQuality,
-    RemoteShortcut, SpecialKey, StreamRequest, TerminalInput, TerminalOutput, VideoFrame,
+    AudioPacket, CameraPacket, ClientInfo, ControlMessage, DirtyTile, InputEvent, MouseBtn,
+    RdpQuality, RemoteShortcut, SpecialKey, StreamRequest, TerminalInput, TerminalOutput,
+    VideoFrame, PROTOCOL_VERSION,
 };
-use quinn::{ClientConfig, Endpoint, RecvStream, SendStream};
+use quinn::{Connection, Endpoint, RecvStream, SendStream};
 use std::{
     collections::VecDeque,
     convert::Infallible,
+    io::{Read, Write},
     net::SocketAddr,
     path::PathBuf,
     pin::Pin,
@@ -38,9 +42,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    process::Command as TokioCommand,
     sync::{mpsc, watch},
 };
 use xcap::Monitor;
@@ -49,6 +51,7 @@ const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_INPUT_EVENT_BYTES: usize = 1024 * 1024;
 const MAX_AUDIO_PACKET_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CAMERA_PACKET_BYTES: usize = 16 * 1024 * 1024;
+const RDP_TILE_SIZE: u32 = 128;
 
 /// Cuerpo HTTP con longitud exacta para evitar Transfer-Encoding: chunked en Windows WebClient (MRxDAV),
 /// transmitiendo en streaming cuando dav-server ya provee Content-Length (evita cargar archivos grandes en RAM).
@@ -135,25 +138,21 @@ fn main() -> Result<()> {
                 .worker_threads(2)
                 .enable_all()
                 .build()?;
-            rt.block_on(run_client(cfg.server_addr, cfg.webdav_root, cfg.auth_token))
+            rt.block_on(run_client(cfg))
         }
     }
 }
 
-async fn run_client(
-    server_addr: SocketAddr,
-    webdav_root: PathBuf,
-    auth_token: Option<String>,
-) -> Result<()> {
+async fn run_client(cfg: autostart::RunConfig) -> Result<()> {
     rustls::crypto::ring::default_provider()
         .install_default()
         .unwrap();
 
-    let webdav_addr = start_local_webdav(webdav_root.clone()).await?;
+    let webdav_addr = start_local_webdav(cfg.webdav_root.clone()).await?;
     println!(
         "📂 Servicio WebDAV listo en {} (Carpeta: {})",
         webdav_addr,
-        webdav_root.display()
+        cfg.webdav_root.display()
     );
 
     let info = ClientInfo {
@@ -162,19 +161,56 @@ async fn run_client(
         os: std::env::consts::OS.to_string(),
     };
 
-    let client_config = configure_client()?;
-    let mut endpoint = Endpoint::client("0.0.0.0:0".parse()?)?;
-    endpoint.set_default_client_config(client_config);
+    let endpoint = Endpoint::client("0.0.0.0:0".parse()?)?;
+    let known_servers_path = autostart::known_servers_path();
 
     loop {
-        println!("🔄 Conectando al servidor en {}...", server_addr);
+        let target_addr = if cfg.auto_discover {
+            println!("🔎 Buscando servidor Remote Bridge en la red LAN (UDP :4434)...");
+            let discovered = tokio::task::spawn_blocking(|| {
+                tls::discover_lan_server(Duration::from_secs(3))
+            })
+            .await
+            .ok()
+            .flatten();
+            match discovered {
+                Some((addr, reply)) => {
+                    println!(
+                        "📡 Servidor LAN descubierto: {} ({}) [FP: {}]",
+                        reply.hostname,
+                        addr,
+                        protocol::short_fingerprint(&reply.cert_fingerprint)
+                    );
+                    addr
+                }
+                None => {
+                    println!(
+                        "⚠️ No se encontró servidor vía LAN; usando dirección de respaldo {}...",
+                        cfg.server_addr
+                    );
+                    cfg.server_addr
+                }
+            }
+        } else {
+            cfg.server_addr
+        };
+
+        let client_config = tls::build_client_config(
+            target_addr.to_string(),
+            cfg.cert_fingerprint.clone(),
+            cfg.trust_new_cert,
+            known_servers_path.clone(),
+        )?;
+
+        println!("🔄 Conectando al servidor en {}...", target_addr);
         match connect_and_run(
             &endpoint,
-            server_addr,
+            client_config,
+            target_addr,
             &info,
-            auth_token.as_deref(),
+            cfg.auth_token.as_deref(),
             webdav_addr,
-            &webdav_root,
+            &cfg.webdav_root,
         )
         .await
         {
@@ -187,13 +223,16 @@ async fn run_client(
 
 async fn connect_and_run(
     endpoint: &Endpoint,
+    client_config: quinn::ClientConfig,
     server_addr: SocketAddr,
     info: &ClientInfo,
     auth_token: Option<&str>,
     webdav_addr: SocketAddr,
     webdav_root: &PathBuf,
 ) -> Result<()> {
-    let conn = endpoint.connect(server_addr, "localhost")?.await?;
+    let conn = endpoint
+        .connect_with(client_config, server_addr, "localhost")?
+        .await?;
     println!("🔒 Túnel QUIC establecido con {}", server_addr);
 
     // Solo evitar suspensión mientras haya una sesión activa con el servidor (ahorra batería)
@@ -206,7 +245,8 @@ async fn connect_and_run(
         .ok();
 
     let (mut send, mut recv) = conn.open_bi().await?;
-    let msg = bincode::serialize(&ControlMessage::RegisterWithToken {
+    let msg = bincode::serialize(&ControlMessage::RegisterV2 {
+        protocol_version: PROTOCOL_VERSION,
         info: info.clone(),
         token: auth_token.map(|s| s.to_string()),
     })?;
@@ -217,7 +257,10 @@ async fn connect_and_run(
     let reply: ControlMessage = bincode::deserialize(&reply_buf)?;
     match reply {
         ControlMessage::Registered { .. } => {
-            println!("✅ Registrado como {} ({})", info.hostname, info.id);
+            println!(
+                "✅ Registrado como {} ({}) [protocolo v{}]",
+                info.hostname, info.id, PROTOCOL_VERSION
+            );
         }
         ControlMessage::Rejected { reason } => {
             anyhow::bail!("Acceso rechazado por el servidor: {}", reason);
@@ -237,8 +280,11 @@ async fn connect_and_run(
     loop {
         let (send, recv) = conn.accept_bi().await?;
         let root_dir = webdav_root.clone();
+        let conn_for_stream = conn.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle_server_stream(send, recv, webdav_addr, root_dir).await {
+            if let Err(e) =
+                handle_server_stream(conn_for_stream, send, recv, webdav_addr, root_dir).await
+            {
                 eprintln!("Error en stream bidireccional: {}", e);
             }
         });
@@ -246,6 +292,7 @@ async fn connect_and_run(
 }
 
 async fn handle_server_stream(
+    conn: Connection,
     mut send: SendStream,
     mut recv: RecvStream,
     webdav_addr: SocketAddr,
@@ -283,7 +330,7 @@ async fn handle_server_stream(
             let _ = tokio::io::copy_bidirectional(&mut quic_stream, &mut dav_stream).await;
         }
         StreamRequest::RemoteDesktop => {
-            handle_remote_desktop(send, recv).await?;
+            handle_remote_desktop(conn, send, recv).await?;
         }
         StreamRequest::Terminal => {
             handle_terminal(send, recv, webdav_root).await?;
@@ -293,6 +340,30 @@ async fn handle_server_stream(
         }
         StreamRequest::FileUpload { filename, size } => {
             features::handle_file_upload(send, recv, webdav_root, filename, size).await?;
+        }
+        StreamRequest::FileUploadTo {
+            rel_dir,
+            filename,
+            size,
+        } => {
+            features::handle_file_upload_to(send, recv, webdav_root, rel_dir, filename, size)
+                .await?;
+        }
+        StreamRequest::FileList { rel_path } => {
+            features::handle_file_list(send, webdav_root, rel_path).await?;
+        }
+        StreamRequest::FileDownload { rel_path } => {
+            features::handle_file_download(send, webdav_root, rel_path).await?;
+        }
+        StreamRequest::ReversePortForward {
+            tunnel_id,
+            remote_listen_port,
+        } => {
+            features::handle_reverse_port_forward(conn, send, recv, tunnel_id, remote_listen_port)
+                .await?;
+        }
+        StreamRequest::RemoteAudio => {
+            features::handle_remote_audio(send, recv).await?;
         }
         StreamRequest::Telemetry => {
             features::handle_telemetry(send, recv, webdav_root).await?;
@@ -315,42 +386,38 @@ async fn send_terminal_output(send: &mut SendStream, msg: &TerminalOutput) -> Re
     Ok(())
 }
 
-fn interrupt_child_processes(shell_pid: u32) {
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        let ps_cmd = format!(
-            "Get-CimInstance Win32_Process -Filter 'ParentProcessId={}' | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}",
-            shell_pid
-        );
-        let _ = std::process::Command::new("powershell.exe")
-            .args(["-NoLogo", "-NoProfile", "-Command", &ps_cmd])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = std::process::Command::new("pkill")
-            .args(["-INT", "-P", &shell_pid.to_string()])
-            .output();
-    }
-}
-
 async fn handle_terminal(
     mut send: SendStream,
     mut recv: RecvStream,
     working_dir: PathBuf,
 ) -> Result<()> {
-    println!("💻 Terminal remota iniciada en {}", working_dir.display());
+    println!("💻 Terminal PTY remota iniciada en {}", working_dir.display());
+
+    let pty_system = native_pty_system();
+    let pair = match pty_system.openpty(PtySize {
+        rows: 30,
+        cols: 110,
+        pixel_width: 0,
+        pixel_height: 0,
+    }) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = send_terminal_output(
+                &mut send,
+                &TerminalOutput::Stderr(format!("No se pudo abrir PTY: {}\n", e)),
+            )
+            .await;
+            let _ = send_terminal_output(&mut send, &TerminalOutput::Exited(None)).await;
+            let _ = send.finish();
+            return Ok(());
+        }
+    };
 
     #[cfg(target_os = "windows")]
     let (shell_label, mut cmd) = {
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        let mut c = TokioCommand::new("powershell.exe");
-        c.args(["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "-"]);
-        c.creation_flags(CREATE_NO_WINDOW);
-        ("PowerShell".to_string(), c)
+        let mut c = CommandBuilder::new("powershell.exe");
+        c.args(["-NoLogo", "-NoProfile"]);
+        ("PowerShell (PTY)".to_string(), c)
     };
 
     #[cfg(not(target_os = "windows"))]
@@ -368,19 +435,18 @@ async fn handle_terminal(
                 }
             })
             .unwrap_or_else(|| "/bin/sh".to_string());
-        let c = TokioCommand::new(&shell);
-        (shell, c)
+        let label = format!("{} (PTY)", shell);
+        let c = CommandBuilder::new(shell);
+        (label, c)
     };
 
     if working_dir.exists() {
-        cmd.current_dir(&working_dir);
+        cmd.cwd(&working_dir);
     }
-    cmd.stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("COLORTERM", "truecolor");
 
-    let mut child = match cmd.spawn() {
+    let mut child = match pair.slave.spawn_command(cmd) {
         Ok(c) => c,
         Err(e) => {
             let _ = send_terminal_output(
@@ -393,30 +459,18 @@ async fn handle_terminal(
             return Ok(());
         }
     };
+    drop(pair.slave);
 
-    let shell_pid = child.id();
-    let mut child_stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| anyhow::anyhow!("No se pudo obtener stdin del shell"))?;
-    let mut child_stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| anyhow::anyhow!("No se pudo obtener stdout del shell"))?;
-    let mut child_stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| anyhow::anyhow!("No se pudo obtener stderr del shell"))?;
-
-    #[cfg(target_os = "windows")]
-    {
-        let _ = child_stdin
-            .write_all(
-                b"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8\n",
-            )
-            .await;
-        let _ = child_stdin.flush().await;
-    }
+    let mut reader = pair
+        .master
+        .try_clone_reader()
+        .map_err(|e| anyhow::anyhow!("No se pudo clonar lector PTY: {}", e))?;
+    let writer = Arc::new(Mutex::new(
+        pair.master
+            .take_writer()
+            .map_err(|e| anyhow::anyhow!("No se pudo obtener escritor PTY: {}", e))?,
+    ));
+    let master = Arc::new(Mutex::new(pair.master));
 
     let _ = send_terminal_output(
         &mut send,
@@ -427,39 +481,21 @@ async fn handle_terminal(
     )
     .await;
 
-    let (out_tx, mut out_rx) = mpsc::channel::<TerminalOutput>(128);
-    let stdout_tx = out_tx.clone();
-    let stdout_task = tokio::spawn(async move {
+    let (out_tx, mut out_rx) = mpsc::channel::<TerminalOutput>(256);
+    let reader_task = tokio::task::spawn_blocking(move || {
         let mut buf = [0u8; 4096];
         loop {
-            match child_stdout.read(&mut buf).await {
+            match reader.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     let text = String::from_utf8_lossy(&buf[..n]).into_owned();
-                    if stdout_tx.send(TerminalOutput::Stdout(text)).await.is_err() {
+                    if out_tx.blocking_send(TerminalOutput::Stdout(text)).is_err() {
                         break;
                     }
                 }
             }
         }
     });
-
-    let stderr_tx = out_tx.clone();
-    let stderr_task = tokio::spawn(async move {
-        let mut buf = [0u8; 4096];
-        loop {
-            match child_stderr.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    let text = String::from_utf8_lossy(&buf[..n]).into_owned();
-                    if stderr_tx.send(TerminalOutput::Stderr(text)).await.is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-    });
-    drop(out_tx);
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let writer_shutdown_tx = shutdown_tx.clone();
@@ -482,6 +518,8 @@ async fn handle_terminal(
     });
 
     let input_shutdown_tx = shutdown_tx.clone();
+    let pty_writer = writer.clone();
+    let pty_master = master.clone();
     let input_task = tokio::spawn(async move {
         loop {
             let mut len_buf = [0u8; 4];
@@ -509,18 +547,36 @@ async fn handle_terminal(
                 match input {
                     TerminalInput::Command(line) => {
                         let mut bytes = line.into_bytes();
-                        if !bytes.ends_with(b"\n") {
-                            bytes.push(b'\n');
+                        if !bytes.ends_with(b"\r") && !bytes.ends_with(b"\n") {
+                            bytes.push(b'\r');
                         }
-                        if child_stdin.write_all(&bytes).await.is_err()
-                            || child_stdin.flush().await.is_err()
-                        {
-                            break;
+                        if let Ok(mut w) = pty_writer.lock() {
+                            if w.write_all(&bytes).is_err() || w.flush().is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    TerminalInput::RawBytes(bytes) => {
+                        if let Ok(mut w) = pty_writer.lock() {
+                            if w.write_all(&bytes).is_err() || w.flush().is_err() {
+                                break;
+                            }
                         }
                     }
                     TerminalInput::Interrupt => {
-                        if let Some(pid) = shell_pid {
-                            tokio::task::spawn_blocking(move || interrupt_child_processes(pid));
+                        if let Ok(mut w) = pty_writer.lock() {
+                            let _ = w.write_all(&[0x03]);
+                            let _ = w.flush();
+                        }
+                    }
+                    TerminalInput::Resize { cols, rows } => {
+                        if let Ok(m) = pty_master.lock() {
+                            let _ = m.resize(PtySize {
+                                rows: rows.max(4),
+                                cols: cols.max(20),
+                                pixel_width: 0,
+                                pixel_height: 0,
+                            });
                         }
                     }
                 }
@@ -530,24 +586,31 @@ async fn handle_terminal(
         let _ = input_shutdown_tx.send(true);
     });
 
+    let child_killer = child.clone_killer();
+    let wait_handle = tokio::task::spawn_blocking(move || {
+        child.wait().ok().map(|s| s.exit_code() as i32)
+    });
+
     let mut wait_shutdown = shutdown_tx.subscribe();
     let exit_code = tokio::select! {
-        status = child.wait() => status.ok().and_then(|s| s.code()),
+        res = wait_handle => res.ok().flatten(),
         _ = wait_shutdown.changed() => {
-            let _ = child.kill().await;
+            let mut killer = child_killer;
+            let _ = tokio::task::spawn_blocking(move || { let _ = killer.kill(); }).await;
             None
         }
     };
 
     let _ = shutdown_tx.send(true);
-    stdout_task.abort();
-    stderr_task.abort();
+    drop(writer);
+    drop(master);
     let _ = input_task.await;
+    reader_task.abort();
     if let Ok(mut send) = writer_task.await {
         let _ = send_terminal_output(&mut send, &TerminalOutput::Exited(exit_code)).await;
         let _ = send.finish();
     }
-    println!("💻 Terminal remota finalizada");
+    println!("💻 Terminal PTY remota finalizada");
     Ok(())
 }
 
@@ -556,14 +619,120 @@ fn quality_to_u8(q: RdpQuality) -> u8 {
         RdpQuality::High => 0,
         RdpQuality::Balanced => 1,
         RdpQuality::Low => 2,
+        RdpQuality::Auto => 3,
     }
 }
 
-fn quality_params(code: u8) -> (u32, u8, Duration) {
-    match code {
+fn quality_params(code: u8, rtt_ms: u128) -> (u32, u8, Duration) {
+    let effective = if code == 3 {
+        if rtt_ms > 140 {
+            2
+        } else if rtt_ms > 60 {
+            1
+        } else {
+            0
+        }
+    } else {
+        code
+    };
+    match effective {
         0 => (1920, 78, Duration::from_millis(33)), // High: ~30 FPS, 1080p
         2 => (1280, 50, Duration::from_millis(50)), // Low: ~20 FPS, 720p
         _ => (1600, 65, Duration::from_millis(40)), // Balanced: ~25 FPS, 1600w
+    }
+}
+
+fn hash_rgb_tile(
+    rgb: &[u8],
+    frame_w: u32,
+    tx: u32,
+    ty: u32,
+    tw: u32,
+    th: u32,
+) -> u64 {
+    let stride = (frame_w as usize) * 3;
+    let row_bytes = (tw as usize) * 3;
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for dy in (0..th as usize).step_by(2) {
+        let start = ((ty as usize) + dy) * stride + (tx as usize) * 3;
+        let row = &rgb[start..start + row_bytes];
+        let mut i = 0;
+        while i + 8 <= row.len() {
+            let chunk = u64::from_ne_bytes([
+                row[i], row[i + 1], row[i + 2], row[i + 3],
+                row[i + 4], row[i + 5], row[i + 6], row[i + 7],
+            ]);
+            hash ^= chunk;
+            hash = hash.wrapping_mul(0x100000001b3);
+            i += 8;
+        }
+        while i < row.len() {
+            hash ^= row[i] as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+            i += 1;
+        }
+    }
+    hash
+}
+
+fn extract_rgb_tile(
+    rgb: &[u8],
+    frame_w: u32,
+    tx: u32,
+    ty: u32,
+    tw: u32,
+    th: u32,
+    out: &mut Vec<u8>,
+) {
+    let stride = (frame_w as usize) * 3;
+    let row_bytes = (tw as usize) * 3;
+    out.clear();
+    out.reserve((th as usize) * row_bytes);
+    for dy in 0..th as usize {
+        let start = ((ty as usize) + dy) * stride + (tx as usize) * 3;
+        out.extend_from_slice(&rgb[start..start + row_bytes]);
+    }
+}
+
+fn compute_dirty_tiles(
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+    prev_hashes: &mut Vec<u64>,
+    prev_dims: &mut (u32, u32),
+    force_keyframe: bool,
+) -> Option<Vec<(u32, u32, u32, u32)>> {
+    let cols = width.div_ceil(RDP_TILE_SIZE);
+    let rows = height.div_ceil(RDP_TILE_SIZE);
+    let total = (cols * rows) as usize;
+    let reset = force_keyframe || *prev_dims != (width, height) || prev_hashes.len() != total;
+    if reset {
+        prev_hashes.clear();
+        prev_hashes.resize(total, 0);
+        *prev_dims = (width, height);
+    }
+
+    let mut dirty = Vec::new();
+    let mut idx = 0usize;
+    for r in 0..rows {
+        let ty = r * RDP_TILE_SIZE;
+        let th = RDP_TILE_SIZE.min(height - ty);
+        for c in 0..cols {
+            let tx = c * RDP_TILE_SIZE;
+            let tw = RDP_TILE_SIZE.min(width - tx);
+            let h = hash_rgb_tile(rgb, width, tx, ty, tw, th);
+            if reset || prev_hashes[idx] != h {
+                prev_hashes[idx] = h;
+                dirty.push((tx, ty, tw, th));
+            }
+            idx += 1;
+        }
+    }
+
+    if reset || (dirty.len() * 100 > total * 55) {
+        None // Full keyframe is more efficient
+    } else {
+        Some(dirty)
     }
 }
 
@@ -605,7 +774,11 @@ fn rgba_to_rgb_into(rgba: &[u8], out: &mut Vec<u8>) {
     }
 }
 
-async fn handle_remote_desktop(mut send: SendStream, mut recv: RecvStream) -> Result<()> {
+async fn handle_remote_desktop(
+    conn: Connection,
+    mut send: SendStream,
+    mut recv: RecvStream,
+) -> Result<()> {
     println!("🖥️ Escritorio remoto iniciado");
 
     let _display_awake = keepawake::Builder::default()
@@ -617,11 +790,13 @@ async fn handle_remote_desktop(mut send: SendStream, mut recv: RecvStream) -> Re
         .create()
         .ok();
 
+    let screen_x = Arc::new(AtomicI32::new(0));
+    let screen_y = Arc::new(AtomicI32::new(0));
     let screen_w = Arc::new(AtomicI32::new(1920));
     let screen_h = Arc::new(AtomicI32::new(1080));
     let stop_flag = Arc::new(AtomicBool::new(false));
     let requested_monitor = Arc::new(AtomicU8::new(0));
-    let quality_code = Arc::new(AtomicU8::new(quality_to_u8(RdpQuality::High)));
+    let quality_code = Arc::new(AtomicU8::new(quality_to_u8(RdpQuality::Auto)));
     let input_activity = Arc::new(AtomicBool::new(true));
     let force_keyframe = Arc::new(AtomicBool::new(true));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -686,6 +861,8 @@ async fn handle_remote_desktop(mut send: SendStream, mut recv: RecvStream) -> Re
         let _ = rx_shutdown_tx.send(true);
     });
 
+    let in_x = screen_x.clone();
+    let in_y = screen_y.clone();
     let in_w = screen_w.clone();
     let in_h = screen_h.clone();
     let input_exec_task = tokio::task::spawn_blocking(move || -> Result<()> {
@@ -696,10 +873,12 @@ async fn handle_remote_desktop(mut send: SendStream, mut recv: RecvStream) -> Re
         while let Some(event) = input_rx.blocking_recv() {
             match event {
                 InputEvent::MouseMove { x_norm, y_norm } => {
+                    let ox = in_x.load(Ordering::Relaxed);
+                    let oy = in_y.load(Ordering::Relaxed);
                     let w = in_w.load(Ordering::Relaxed);
                     let h = in_h.load(Ordering::Relaxed);
-                    let x = (x_norm * w as f32) as i32;
-                    let y = (y_norm * h as f32) as i32;
+                    let x = ox + (x_norm * w as f32) as i32;
+                    let y = oy + (y_norm * h as f32) as i32;
                     let _ = enigo.move_mouse(x, y, Coordinate::Abs);
                 }
                 InputEvent::MouseDown { button } => {
@@ -777,6 +956,8 @@ async fn handle_remote_desktop(mut send: SendStream, mut recv: RecvStream) -> Re
         Ok(())
     });
 
+    let cap_x = screen_x.clone();
+    let cap_y = screen_y.clone();
     let cap_w = screen_w.clone();
     let cap_h = screen_h.clone();
     let cap_stop = stop_flag.clone();
@@ -788,8 +969,11 @@ async fn handle_remote_desktop(mut send: SendStream, mut recv: RecvStream) -> Re
         let mut active_mon_idx: u8 = 0;
         let mut monitor_count: u8 = 1;
         let mut rgb_buf: Vec<u8> = Vec::with_capacity(1920 * 1080 * 3);
+        let mut tile_rgb_buf: Vec<u8> = Vec::with_capacity((RDP_TILE_SIZE * RDP_TILE_SIZE * 3) as usize);
         let mut jpeg_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
         let mut encoded_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
+        let mut prev_tile_hashes: Vec<u64> = Vec::new();
+        let mut prev_dims: (u32, u32) = (0, 0);
         let mut last_fp: Option<u64> = None;
         let mut last_change_at = Instant::now();
 
@@ -797,7 +981,8 @@ async fn handle_remote_desktop(mut send: SendStream, mut recv: RecvStream) -> Re
             let start = Instant::now();
             let desired_idx = requested_monitor.load(Ordering::Acquire);
             let q_code = quality_code.load(Ordering::Acquire);
-            let (max_w, jpeg_quality, active_interval) = quality_params(q_code);
+            let rtt_ms = conn.rtt().as_millis();
+            let (max_w, jpeg_quality, active_interval) = quality_params(q_code, rtt_ms);
 
             if active_monitor.is_none() || active_mon_idx != desired_idx {
                 if let Ok(monitors) = Monitor::all() {
@@ -808,6 +993,10 @@ async fn handle_remote_desktop(mut send: SendStream, mut recv: RecvStream) -> Re
                         active_mon_idx = clamped_idx as u8;
                         requested_monitor.store(active_mon_idx, Ordering::Release);
                         if let Some(m) = monitors.into_iter().nth(clamped_idx) {
+                            if let (Ok(mx), Ok(my)) = (m.x(), m.y()) {
+                                cap_x.store(mx, Ordering::Relaxed);
+                                cap_y.store(my, Ordering::Relaxed);
+                            }
                             if let (Ok(w), Ok(h)) = (m.width(), m.height()) {
                                 cap_w.store(w as i32, Ordering::Relaxed);
                                 cap_h.store(h as i32, Ordering::Relaxed);
@@ -821,6 +1010,7 @@ async fn handle_remote_desktop(mut send: SendStream, mut recv: RecvStream) -> Re
                             }
                             active_monitor = Some(m);
                             last_fp = None;
+                            prev_dims = (0, 0);
                         }
                     }
                 }
@@ -858,6 +1048,10 @@ async fn handle_remote_desktop(mut send: SendStream, mut recv: RecvStream) -> Re
                         last_fp = Some(fp);
                         last_change_at = Instant::now();
 
+                        if let (Ok(mx), Ok(my)) = (monitor.x(), monitor.y()) {
+                            cap_x.store(mx, Ordering::Relaxed);
+                            cap_y.store(my, Ordering::Relaxed);
+                        }
                         if let (Ok(lw), Ok(lh)) = (monitor.width(), monitor.height()) {
                             cap_w.store(lw as i32, Ordering::Relaxed);
                             cap_h.store(lh as i32, Ordering::Relaxed);
@@ -879,21 +1073,72 @@ async fn handle_remote_desktop(mut send: SendStream, mut recv: RecvStream) -> Re
                             (raw_w, raw_h)
                         };
 
-                        jpeg_buf.clear();
-                        let mut encoder =
-                            JpegEncoder::new_with_quality(&mut jpeg_buf, jpeg_quality);
-                        encoder.encode(&rgb_buf, width, height, image::ExtendedColorType::Rgb8)?;
-
-                        let frame = VideoFrame {
+                        let dirty_rects = compute_dirty_tiles(
+                            &rgb_buf,
                             width,
                             height,
-                            monitor_index: active_mon_idx,
-                            monitor_count,
-                            jpeg_data: std::mem::take(&mut jpeg_buf),
+                            &mut prev_tile_hashes,
+                            &mut prev_dims,
+                            force,
+                        );
+
+                        let frame = match dirty_rects {
+                            Some(rects) if rects.is_empty() => {
+                                let elapsed = start.elapsed();
+                                if elapsed < active_interval {
+                                    std::thread::sleep(active_interval - elapsed);
+                                }
+                                continue;
+                            }
+                            Some(rects) => {
+                                let mut tiles = Vec::with_capacity(rects.len());
+                                for (tx, ty, tw, th) in rects {
+                                    extract_rgb_tile(&rgb_buf, width, tx, ty, tw, th, &mut tile_rgb_buf);
+                                    let mut tile_jpeg = Vec::with_capacity(8192);
+                                    let mut enc = JpegEncoder::new_with_quality(&mut tile_jpeg, jpeg_quality);
+                                    if enc
+                                        .encode(&tile_rgb_buf, tw, th, image::ExtendedColorType::Rgb8)
+                                        .is_ok()
+                                    {
+                                        tiles.push(DirtyTile {
+                                            x: tx,
+                                            y: ty,
+                                            width: tw,
+                                            height: th,
+                                            jpeg_data: tile_jpeg,
+                                        });
+                                    }
+                                }
+                                VideoFrame {
+                                    width,
+                                    height,
+                                    monitor_index: active_mon_idx,
+                                    monitor_count,
+                                    jpeg_data: Vec::new(),
+                                    tiles,
+                                }
+                            }
+                            None => {
+                                jpeg_buf.clear();
+                                let mut encoder =
+                                    JpegEncoder::new_with_quality(&mut jpeg_buf, jpeg_quality);
+                                encoder.encode(&rgb_buf, width, height, image::ExtendedColorType::Rgb8)?;
+                                VideoFrame {
+                                    width,
+                                    height,
+                                    monitor_index: active_mon_idx,
+                                    monitor_count,
+                                    jpeg_data: std::mem::take(&mut jpeg_buf),
+                                    tiles: Vec::new(),
+                                }
+                            }
                         };
+
                         encoded_buf.clear();
                         bincode::serialize_into(&mut encoded_buf, &frame)?;
-                        jpeg_buf = frame.jpeg_data;
+                        if !frame.jpeg_data.is_empty() {
+                            jpeg_buf = frame.jpeg_data;
+                        }
                         let len = (encoded_buf.len() as u32).to_be_bytes();
 
                         let write_res = rt.block_on(async {
@@ -914,6 +1159,7 @@ async fn handle_remote_desktop(mut send: SendStream, mut recv: RecvStream) -> Re
                     Err(_) => {
                         active_monitor = None;
                         last_fp = None;
+                        prev_dims = (0, 0);
                         std::thread::sleep(Duration::from_millis(250));
                         continue;
                     }
@@ -1219,24 +1465,30 @@ fn map_enigo_special_key(key: SpecialKey) -> Key {
     }
 }
 
-fn configure_client() -> Result<ClientConfig> {
-    let mut roots = rustls::RootCertStore::empty();
-    roots.add(rustls::pki_types::CertificateDer::from(
-        protocol::SERVER_CERT_DER.to_vec(),
-    ))?;
-
-    let mut client_config = ClientConfig::with_root_certificates(Arc::new(roots))?;
-    let mut transport = quinn::TransportConfig::default();
-    transport.keep_alive_interval(Some(Duration::from_secs(5)));
-    transport.max_concurrent_bidi_streams(512u32.into());
-    client_config.transport_config(Arc::new(transport));
-
-    Ok(client_config)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dirty_tile_detector_isolates_single_changed_tile() {
+        let width = 256u32;
+        let height = 256u32;
+        let mut rgb = vec![10u8; (width * height * 3) as usize];
+        let mut hashes = Vec::new();
+        let mut dims = (0, 0);
+
+        // First frame forces keyframe (None)
+        assert!(compute_dirty_tiles(&rgb, width, height, &mut hashes, &mut dims, true).is_none());
+        // Identical frame yields 0 dirty tiles
+        let empty = compute_dirty_tiles(&rgb, width, height, &mut hashes, &mut dims, false).unwrap();
+        assert!(empty.is_empty());
+
+        // Mutate one pixel in bottom-right tile (128..256, 128..256)
+        let idx = ((140 * width + 140) * 3) as usize;
+        rgb[idx] = 255;
+        let dirty = compute_dirty_tiles(&rgb, width, height, &mut hashes, &mut dims, false).unwrap();
+        assert_eq!(dirty, vec![(128, 128, 128, 128)]);
+    }
 
     #[test]
     fn fingerprint_detects_identical_and_changed_frames() {

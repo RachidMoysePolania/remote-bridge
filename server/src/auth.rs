@@ -7,7 +7,8 @@ use std::{
 use uuid::Uuid;
 
 pub struct AuthStore {
-    token: String,
+    token: Mutex<String>,
+    token_path: Option<PathBuf>,
     approved: Mutex<HashSet<Uuid>>,
     approved_path: Option<PathBuf>,
 }
@@ -19,6 +20,7 @@ impl AuthStore {
             let _ = fs::create_dir_all(d);
         }
 
+        let token_path = dir.as_ref().map(|d| d.join("server_token.txt"));
         let token = std::env::var("REMOTE_BRIDGE_TOKEN")
             .ok()
             .map(|s| s.trim().to_string())
@@ -33,19 +35,35 @@ impl AuthStore {
             .unwrap_or_default();
 
         Self {
-            token,
+            token: Mutex::new(token),
+            token_path,
             approved: Mutex::new(approved),
             approved_path,
         }
     }
 
-    pub fn token(&self) -> &str {
-        &self.token
+    pub fn token(&self) -> String {
+        self.token
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn regenerate_token(&self) -> String {
+        let new_tok = generate_pairing_token();
+        if let Ok(mut guard) = self.token.lock() {
+            *guard = new_tok.clone();
+        }
+        if let Some(ref path) = self.token_path {
+            let _ = fs::write(path, format!("{}\n", new_tok));
+        }
+        new_tok
     }
 
     pub fn is_authorized(&self, client_id: Uuid, provided_token: Option<&str>) -> bool {
         if let Some(tok) = provided_token {
-            if tok.trim() == self.token {
+            let current = self.token();
+            if !current.is_empty() && tok.trim() == current {
                 self.approve(client_id);
                 return true;
             }
@@ -81,7 +99,7 @@ impl AuthStore {
     }
 }
 
-fn server_data_dir() -> Option<PathBuf> {
+pub fn server_data_dir() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
         std::env::var_os("LOCALAPPDATA")

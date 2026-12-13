@@ -7,9 +7,10 @@ use hyper_util::{
     server::conn::auto::Builder,
 };
 use protocol::{
-    AudioPacket, CameraPacket, ClientInfo, ClipboardMessage, ControlMessage, FileUploadAck,
-    InputEvent, MouseBtn, PowerCommand, SpecialKey, StreamRequest, SystemTelemetry, TerminalInput,
-    TerminalOutput, VideoFrame,
+    AudioPacket, CameraPacket, ClientInfo, ClientStreamRequest, ClipboardMessage, ControlMessage,
+    DirtyTile, FileDownloadMeta, FileEntry, FileListResponse, FileUploadAck, InputEvent, MouseBtn,
+    PowerCommand, SpecialKey, StreamRequest, SystemTelemetry, TerminalInput, TerminalOutput,
+    VideoFrame, PROTOCOL_VERSION,
 };
 use quinn::{ClientConfig, Connection, Endpoint, ServerConfig};
 use std::{convert::Infallible, net::SocketAddr, sync::Arc, time::Duration};
@@ -68,22 +69,26 @@ async fn run_server_session(conn: Connection, registry: TestRegistry) -> Result<
     let buf = recv.read_to_end(4096).await?;
     let msg: ControlMessage = bincode::deserialize(&buf)?;
 
-    let client_info = match msg {
-        ControlMessage::Register(info) => info,
-        ControlMessage::RegisterWithToken { info, token } => {
-            if token.as_deref() != Some(TEST_TOKEN) {
-                let rej = bincode::serialize(&ControlMessage::Rejected {
-                    reason: "invalid token".to_string(),
-                })?;
-                send.write_all(&rej).await?;
-                send.finish()?;
-                let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
-                return Ok(());
-            }
-            info
-        }
+    let (client_info, client_ver, tok) = match msg {
+        ControlMessage::RegisterV2 {
+            protocol_version,
+            info,
+            token,
+        } => (info, protocol_version, token),
+        ControlMessage::Register(info) => (info, 1, None),
+        ControlMessage::RegisterWithToken { info, token } => (info, 1, token),
         _ => anyhow::bail!("Primer mensaje inválido"),
     };
+
+    if client_ver != PROTOCOL_VERSION || tok.as_deref() != Some(TEST_TOKEN) {
+        let rej = bincode::serialize(&ControlMessage::Rejected {
+            reason: "version mismatch or invalid token".to_string(),
+        })?;
+        send.write_all(&rej).await?;
+        send.finish()?;
+        let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+        return Ok(());
+    }
 
     let client_id = client_info.id;
     let ack = bincode::serialize(&ControlMessage::Registered {
@@ -215,7 +220,8 @@ async fn spawn_test_client(
     let client_id = Uuid::new_v4();
 
     let (mut send, mut recv) = conn.open_bi().await?;
-    let reg_msg = bincode::serialize(&ControlMessage::RegisterWithToken {
+    let reg_msg = bincode::serialize(&ControlMessage::RegisterV2 {
+        protocol_version: PROTOCOL_VERSION,
         info: ClientInfo {
             id: client_id,
             hostname: hostname.to_string(),
@@ -239,6 +245,7 @@ async fn spawn_test_client(
         while let Ok((mut s, mut r)) = conn_bi.accept_bi().await {
             let in_tx = input_tx.clone();
             let dir = root_dir.clone();
+            let c_outer = conn_bi.clone();
             tokio::spawn(async move {
                 let mut len_b = [0u8; 4];
                 r.read_exact(&mut len_b).await.unwrap();
@@ -267,6 +274,13 @@ async fn spawn_test_client(
                             monitor_index: 0,
                             monitor_count: 2,
                             jpeg_data: vec![0xFF, 0xD8, 0xFF, 0xD9],
+                            tiles: vec![DirtyTile {
+                                x: 0,
+                                y: 0,
+                                width: 128,
+                                height: 128,
+                                jpeg_data: vec![0xFF, 0xD8, 0xFF, 0xD9],
+                            }],
                         };
                         let enc = bincode::serialize(&fake_frame).unwrap();
                         let _ = s.write_all(&(enc.len() as u32).to_be_bytes()).await;
@@ -285,6 +299,62 @@ async fn spawn_test_client(
                                 let _ = in_tx.send(ev);
                             }
                         }
+                    }
+                    StreamRequest::FileList { rel_path } => {
+                        let resp = FileListResponse::Ok {
+                            rel_path,
+                            entries: vec![FileEntry {
+                                name: "proyecto.rs".to_string(),
+                                is_dir: false,
+                                size: 32,
+                                modified_secs: 1,
+                            }],
+                        };
+                        let enc = bincode::serialize(&resp).unwrap();
+                        let _ = s.write_all(&(enc.len() as u32).to_be_bytes()).await;
+                        let _ = s.write_all(&enc).await;
+                        let _ = s.finish();
+                    }
+                    StreamRequest::FileDownload { rel_path } => {
+                        let bytes = tokio::fs::read(dir.join(&rel_path)).await.unwrap();
+                        let meta = bincode::serialize(&FileDownloadMeta::Ok {
+                            filename: rel_path,
+                            size: bytes.len() as u64,
+                        })
+                        .unwrap();
+                        let _ = s.write_all(&(meta.len() as u32).to_be_bytes()).await;
+                        let _ = s.write_all(&meta).await;
+                        let _ = s.write_all(&bytes).await;
+                        let _ = s.finish();
+                    }
+                    StreamRequest::ReversePortForward { tunnel_id, .. } => {
+                        let rev_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                        let bound = rev_listener.local_addr().unwrap().port();
+                        let mut rep = [0u8; 3];
+                        rep[0] = 0x00;
+                        rep[1..3].copy_from_slice(&bound.to_be_bytes());
+                        let _ = s.write_all(&rep).await;
+                        if let Ok((mut tcp, _)) = rev_listener.accept().await {
+                            let (mut cs, cr) = c_outer.open_bi().await.unwrap();
+                            let chdr = bincode::serialize(&ClientStreamRequest::ReverseConnect {
+                                tunnel_id,
+                            })
+                            .unwrap();
+                            let _ = cs.write_all(&(chdr.len() as u32).to_be_bytes()).await;
+                            let _ = cs.write_all(&chdr).await;
+                            let mut q = tokio::io::join(cr, cs);
+                            let _ = tokio::io::copy_bidirectional(&mut tcp, &mut q).await;
+                        }
+                    }
+                    StreamRequest::RemoteAudio => {
+                        let pkt = bincode::serialize(&AudioPacket {
+                            sample_rate: 48000,
+                            samples: vec![0.1, -0.1, 0.2],
+                        })
+                        .unwrap();
+                        let _ = s.write_all(&(pkt.len() as u32).to_be_bytes()).await;
+                        let _ = s.write_all(&pkt).await;
+                        let _ = s.finish();
                     }
                     StreamRequest::Terminal => {
                         let ready = bincode::serialize(&TerminalOutput::Ready {
@@ -676,6 +746,92 @@ async fn test_e2e_full_platform_workflow() -> Result<()> {
     let bad_reply_buf = br.read_to_end(4096).await?;
     let bad_reply: ControlMessage = bincode::deserialize(&bad_reply_buf)?;
     assert!(matches!(bad_reply, ControlMessage::Rejected { .. }));
+
+    // 11. Test Explorador QUIC (FileList) y Descarga Directa (FileDownload)
+    let (mut fl_s, mut fl_r) = conn1.open_bi().await?;
+    let fl_hdr = bincode::serialize(&StreamRequest::FileList {
+        rel_path: String::new(),
+    })?;
+    fl_s.write_all(&(fl_hdr.len() as u32).to_be_bytes()).await?;
+    fl_s.write_all(&fl_hdr).await?;
+    fl_s.finish()?;
+    let mut fl_len = [0u8; 4];
+    fl_r.read_exact(&mut fl_len).await?;
+    let mut fl_buf = vec![0u8; u32::from_be_bytes(fl_len) as usize];
+    fl_r.read_exact(&mut fl_buf).await?;
+    let list_resp: FileListResponse = bincode::deserialize(&fl_buf)?;
+    assert!(matches!(list_resp, FileListResponse::Ok { entries, .. } if entries.len() == 1));
+
+    let (mut dl_s, mut dl_r) = conn1.open_bi().await?;
+    let dl_hdr = bincode::serialize(&StreamRequest::FileDownload {
+        rel_path: "subido.txt".to_string(),
+    })?;
+    dl_s.write_all(&(dl_hdr.len() as u32).to_be_bytes()).await?;
+    dl_s.write_all(&dl_hdr).await?;
+    dl_s.finish()?;
+    let mut dm_len = [0u8; 4];
+    dl_r.read_exact(&mut dm_len).await?;
+    let mut dm_buf = vec![0u8; u32::from_be_bytes(dm_len) as usize];
+    dl_r.read_exact(&mut dm_buf).await?;
+    let dl_meta: FileDownloadMeta = bincode::deserialize(&dm_buf)?;
+    let dl_size = match dl_meta {
+        FileDownloadMeta::Ok { size, .. } => size,
+        FileDownloadMeta::Err(e) => panic!("download err: {}", e),
+    };
+    let mut downloaded = vec![0u8; dl_size as usize];
+    dl_r.read_exact(&mut downloaded).await?;
+    assert_eq!(downloaded, payload);
+
+    // 12. Test Reenvío Reverso (Servidor → Cliente)
+    let (mut rf_s, mut rf_r) = conn1.open_bi().await?;
+    let rf_hdr = bincode::serialize(&StreamRequest::ReversePortForward {
+        tunnel_id: 77,
+        remote_listen_port: 0,
+    })?;
+    rf_s.write_all(&(rf_hdr.len() as u32).to_be_bytes()).await?;
+    rf_s.write_all(&rf_hdr).await?;
+    let mut rf_rep = [0u8; 3];
+    rf_r.read_exact(&mut rf_rep).await?;
+    assert_eq!(rf_rep[0], 0x00);
+    let client_bound_port = u16::from_be_bytes([rf_rep[1], rf_rep[2]]);
+
+    let rev_server_conn = conn1.clone();
+    let rev_srv_task = tokio::spawn(async move {
+        let (mut s, mut r) = rev_server_conn.accept_bi().await.unwrap();
+        let mut l = [0u8; 4];
+        r.read_exact(&mut l).await.unwrap();
+        let mut hb = vec![0u8; u32::from_be_bytes(l) as usize];
+        r.read_exact(&mut hb).await.unwrap();
+        assert!(matches!(
+            bincode::deserialize::<ClientStreamRequest>(&hb).unwrap(),
+            ClientStreamRequest::ReverseConnect { tunnel_id: 77 }
+        ));
+        let mut msg = [0u8; 11];
+        r.read_exact(&mut msg).await.unwrap();
+        assert_eq!(&msg, b"HELLO_LOCAL");
+        s.write_all(b"FROM_SERVER").await.unwrap();
+        let _ = s.finish();
+    });
+
+    let mut rev_client_tcp = TcpStream::connect(("127.0.0.1", client_bound_port)).await?;
+    rev_client_tcp.write_all(b"HELLO_LOCAL").await?;
+    let mut rev_resp = [0u8; 11];
+    rev_client_tcp.read_exact(&mut rev_resp).await?;
+    assert_eq!(&rev_resp, b"FROM_SERVER");
+    rev_srv_task.await?;
+
+    // 13. Test Audio Remoto (Cliente → Servidor)
+    let (mut ra_s, mut ra_r) = conn1.open_bi().await?;
+    let ra_hdr = bincode::serialize(&StreamRequest::RemoteAudio)?;
+    ra_s.write_all(&(ra_hdr.len() as u32).to_be_bytes()).await?;
+    ra_s.write_all(&ra_hdr).await?;
+    let mut ra_len = [0u8; 4];
+    ra_r.read_exact(&mut ra_len).await?;
+    let mut ra_buf = vec![0u8; u32::from_be_bytes(ra_len) as usize];
+    ra_r.read_exact(&mut ra_buf).await?;
+    let ra_pkt: AudioPacket = bincode::deserialize(&ra_buf)?;
+    assert_eq!(ra_pkt.sample_rate, 48000);
+    assert_eq!(ra_pkt.samples, vec![0.1, -0.1, 0.2]);
 
     Ok(())
 }

@@ -1,16 +1,21 @@
 use anyhow::Result;
-use protocol::{ClipboardMessage, FileUploadAck, PowerCommand, SystemTelemetry};
-use quinn::{RecvStream, SendStream};
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use protocol::{
+    AudioPacket, ClientStreamRequest, ClipboardMessage, FileDownloadMeta, FileEntry,
+    FileListResponse, FileUploadAck, PowerCommand, SystemTelemetry,
+};
+use quinn::{Connection, RecvStream, SendStream};
 use std::{
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, UNIX_EPOCH},
 };
 use tokio::{
-    io::AsyncWriteExt,
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
     sync::watch,
 };
 
@@ -874,9 +879,348 @@ pub fn parse_macos_pmset(output: &str) -> Option<(u8, bool)> {
     None
 }
 
+/// Resuelve una ruta relativa dentro de `webdav_root` bloqueando escapes (`..`, prefijos, rutas absolutas)
+pub fn resolve_safe_rel_path(root: &Path, rel_path: &str) -> Option<PathBuf> {
+    let normalized = rel_path.replace('\\', "/");
+    let mut out = root.to_path_buf();
+    for comp in Path::new(&normalized).components() {
+        match comp {
+            Component::Normal(part) => out.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some(out)
+}
+
+pub async fn handle_file_upload_to(
+    send: SendStream,
+    recv: RecvStream,
+    webdav_root: PathBuf,
+    rel_dir: String,
+    filename: String,
+    expected_size: u64,
+) -> Result<()> {
+    let target_dir = match resolve_safe_rel_path(&webdav_root, &rel_dir) {
+        Some(dir) => dir,
+        None => {
+            let mut s = send;
+            let encoded = bincode::serialize(&FileUploadAck::Err(
+                "Directorio destino inválido".to_string(),
+            ))?;
+            let _ = s.write_all(&(encoded.len() as u32).to_be_bytes()).await;
+            let _ = s.write_all(&encoded).await;
+            let _ = s.finish();
+            return Ok(());
+        }
+    };
+    handle_file_upload(send, recv, target_dir, filename, expected_size).await
+}
+
+pub async fn handle_file_list(
+    mut send: SendStream,
+    webdav_root: PathBuf,
+    rel_path: String,
+) -> Result<()> {
+    let resp = match resolve_safe_rel_path(&webdav_root, &rel_path) {
+        None => FileListResponse::Err("Ruta inválida o fuera de la carpeta compartida".to_string()),
+        Some(target_dir) => {
+            let clean_rel = rel_path
+                .replace('\\', "/")
+                .trim_matches('/')
+                .to_string();
+            match tokio::fs::read_dir(&target_dir).await {
+                Ok(mut rd) => {
+                    let mut entries = Vec::new();
+                    while let Ok(Some(entry)) = rd.next_entry().await {
+                        let name = entry.file_name().to_string_lossy().to_string();
+                        if let Ok(meta) = entry.metadata().await {
+                            let modified_secs = meta
+                                .modified()
+                                .ok()
+                                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0);
+                            entries.push(FileEntry {
+                                name,
+                                is_dir: meta.is_dir(),
+                                size: if meta.is_dir() { 0 } else { meta.len() },
+                                modified_secs,
+                            });
+                        }
+                    }
+                    entries.sort_by(|a, b| {
+                        b.is_dir
+                            .cmp(&a.is_dir)
+                            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                    });
+                    FileListResponse::Ok {
+                        rel_path: clean_rel,
+                        entries,
+                    }
+                }
+                Err(e) => FileListResponse::Err(format!("No se pudo leer la carpeta: {}", e)),
+            }
+        }
+    };
+
+    let encoded = bincode::serialize(&resp)?;
+    send.write_all(&(encoded.len() as u32).to_be_bytes()).await?;
+    send.write_all(&encoded).await?;
+    let _ = send.finish();
+    Ok(())
+}
+
+pub async fn handle_file_download(
+    mut send: SendStream,
+    webdav_root: PathBuf,
+    rel_path: String,
+) -> Result<()> {
+    let Some(target) = resolve_safe_rel_path(&webdav_root, &rel_path) else {
+        let encoded = bincode::serialize(&FileDownloadMeta::Err("Ruta inválida".to_string()))?;
+        send.write_all(&(encoded.len() as u32).to_be_bytes()).await?;
+        send.write_all(&encoded).await?;
+        let _ = send.finish();
+        return Ok(());
+    };
+
+    let meta_result = tokio::fs::metadata(&target).await;
+    match meta_result {
+        Ok(meta) if meta.is_file() => {
+            let size = meta.len();
+            let filename = target
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("download.bin")
+                .to_string();
+            let header = bincode::serialize(&FileDownloadMeta::Ok {
+                filename: filename.clone(),
+                size,
+            })?;
+            send.write_all(&(header.len() as u32).to_be_bytes()).await?;
+            send.write_all(&header).await?;
+
+            let mut file = tokio::fs::File::open(&target).await?;
+            let mut buf = vec![0u8; UPLOAD_CHUNK_SIZE];
+            loop {
+                let n = file.read(&mut buf).await?;
+                if n == 0 {
+                    break;
+                }
+                send.write_all(&buf[..n]).await?;
+            }
+            let _ = send.finish();
+            println!(
+                "📤 Archivo enviado por QUIC directo: {} ({} bytes)",
+                filename, size
+            );
+        }
+        Ok(_) => {
+            let encoded = bincode::serialize(&FileDownloadMeta::Err(
+                "La ruta seleccionada es una carpeta, no un archivo".to_string(),
+            ))?;
+            send.write_all(&(encoded.len() as u32).to_be_bytes()).await?;
+            send.write_all(&encoded).await?;
+            let _ = send.finish();
+        }
+        Err(e) => {
+            let encoded = bincode::serialize(&FileDownloadMeta::Err(format!(
+                "No se pudo abrir el archivo: {}",
+                e
+            )))?;
+            send.write_all(&(encoded.len() as u32).to_be_bytes()).await?;
+            send.write_all(&encoded).await?;
+            let _ = send.finish();
+        }
+    }
+
+    Ok(())
+}
+
+/// Reenvío reverso (Servidor → Cliente): abre un listener TCP en el cliente y tuneliza cada conexión hacia el servidor
+pub async fn handle_reverse_port_forward(
+    conn: Connection,
+    mut send: SendStream,
+    mut recv: RecvStream,
+    tunnel_id: u64,
+    remote_listen_port: u16,
+) -> Result<()> {
+    let preferred = std::net::SocketAddr::from(([127, 0, 0, 1], remote_listen_port));
+    let listener = match TcpListener::bind(preferred).await {
+        Ok(l) => l,
+        Err(_) => match TcpListener::bind("127.0.0.1:0").await {
+            Ok(l) => l,
+            Err(_) => {
+                let _ = send.write_all(&[0x01, 0x00, 0x00]).await;
+                let _ = send.finish();
+                return Ok(());
+            }
+        },
+    };
+    let bound_port = listener.local_addr()?.port();
+    let mut reply = [0u8; 3];
+    reply[0] = 0x00;
+    reply[1..3].copy_from_slice(&bound_port.to_be_bytes());
+    send.write_all(&reply).await?;
+
+    println!(
+        "🔁 Reenvío reverso #{} activo en 127.0.0.1:{} (hacia el servidor)",
+        tunnel_id, bound_port
+    );
+
+    let (stop_tx, stop_rx) = watch::channel(false);
+    loop {
+        let accept_res = tokio::select! {
+            res = listener.accept() => res,
+            _ = recv.read_chunk(1, true) => break,
+            _ = conn.closed() => break,
+        };
+        let Ok((mut tcp_socket, _)) = accept_res else {
+            break;
+        };
+        let c = conn.clone();
+        let mut conn_stop = stop_rx.clone();
+        tokio::spawn(async move {
+            let run = async {
+                let (mut s, r) = c.open_bi().await?;
+                let hdr = bincode::serialize(&ClientStreamRequest::ReverseConnect { tunnel_id })?;
+                s.write_all(&(hdr.len() as u32).to_be_bytes()).await?;
+                s.write_all(&hdr).await?;
+                let mut quic_stream = tokio::io::join(r, s);
+                let _ = tokio::io::copy_bidirectional(&mut tcp_socket, &mut quic_stream).await;
+                Ok::<(), anyhow::Error>(())
+            };
+            tokio::select! {
+                _ = run => {},
+                _ = conn_stop.changed() => {},
+            }
+        });
+    }
+
+    let _ = stop_tx.send(true);
+    let _ = send.finish();
+    println!("🔁 Reenvío reverso #{} detenido", tunnel_id);
+    Ok(())
+}
+
+/// Captura audio del sistema/entrada en el cliente y lo envía al servidor durante sesiones RDP
+pub async fn handle_remote_audio(mut send: SendStream, mut recv: RecvStream) -> Result<()> {
+    println!("🔊 Transmisión de audio remoto (Cliente → Servidor) iniciada");
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<AudioPacket>(12);
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let thread_stop = stop_flag.clone();
+
+    let audio_thread = std::thread::spawn(move || {
+        let host = cpal::default_host();
+        // Preferir dispositivo de captura/loopback si existe, o entrada por defecto
+        let device = host
+            .input_devices()
+            .ok()
+            .and_then(|mut devs| {
+                devs.find(|d| {
+                    let n = d.name().unwrap_or_default().to_lowercase();
+                    n.contains("stereo mix")
+                        || n.contains("loopback")
+                        || n.contains("blackhole")
+                        || n.contains("monitor")
+                        || n.contains("what u hear")
+                })
+            })
+            .or_else(|| host.default_input_device());
+
+        let Some(device) = device else {
+            return;
+        };
+
+        let default_cfg = match device.default_input_config() {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        let channels = default_cfg.channels().max(1) as usize;
+        let sample_rate = default_cfg.sample_rate().0;
+        let stream_cfg: cpal::StreamConfig = default_cfg.into();
+        let cb_stop = thread_stop.clone();
+
+        let stream = match device.build_input_stream(
+            &stream_cfg,
+            move |data: &[f32], _| {
+                let mono: Vec<f32> = if channels == 1 {
+                    data.to_vec()
+                } else {
+                    data.chunks(channels)
+                        .map(|frame| frame.iter().sum::<f32>() / (frame.len() as f32))
+                        .collect()
+                };
+                if matches!(
+                    tx.try_send(AudioPacket {
+                        sample_rate,
+                        samples: mono,
+                    }),
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_))
+                ) {
+                    cb_stop.store(true, Ordering::Release);
+                }
+            },
+            |err| eprintln!("Error captura audio remoto: {}", err),
+            None,
+        ) {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+
+        if stream.play().is_err() {
+            return;
+        }
+        while !thread_stop.load(Ordering::Acquire) {
+            std::thread::park_timeout(Duration::from_millis(200));
+        }
+        drop(stream);
+    });
+
+    loop {
+        let pkt = tokio::select! {
+            pkt = rx.recv() => match pkt {
+                Some(p) => p,
+                None => break,
+            },
+            _ = recv.read_chunk(1, true) => break,
+        };
+        let Ok(encoded) = bincode::serialize(&pkt) else {
+            continue;
+        };
+        let len = (encoded.len() as u32).to_be_bytes();
+        if send.write_all(&len).await.is_err() || send.write_all(&encoded).await.is_err() {
+            break;
+        }
+    }
+
+    stop_flag.store(true, Ordering::Release);
+    audio_thread.thread().unpark();
+    drop(rx);
+    let _ = send.finish();
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = audio_thread.join();
+    })
+    .await;
+    println!("🔊 Transmisión de audio remoto detenida");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolves_safe_relative_paths_and_blocks_traversal() {
+        let root = PathBuf::from("/workspace");
+        assert_eq!(
+            resolve_safe_rel_path(&root, "src/main.rs"),
+            Some(PathBuf::from("/workspace/src/main.rs"))
+        );
+        assert_eq!(resolve_safe_rel_path(&root, ""), Some(root.clone()));
+        assert_eq!(resolve_safe_rel_path(&root, "../etc/passwd"), None);
+        assert_eq!(resolve_safe_rel_path(&root, "/etc/passwd"), None);
+    }
 
     #[test]
     fn sanitizes_upload_filenames_against_path_traversal() {
