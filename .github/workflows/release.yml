@@ -42,7 +42,7 @@ jobs:
 
   build-apple:
     name: macOS (arm64 + x86_64) & iOS (XCFramework + SwiftUI)
-    runs-on: macos-15-intel
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -60,13 +60,17 @@ jobs:
       - name: Build iOS SwiftUI app with linked Rust XCFramework
         working-directory: mobile/ios
         run: |
+          set -o pipefail
           xcodebuild \
             -scheme RemoteBridgeMobile \
             -destination "generic/platform=iOS" \
             -configuration Release \
             -derivedDataPath .derived \
             CODE_SIGNING_ALLOWED=NO \
-            build
+            build 2>&1 | tee /tmp/xcode.log || {
+              grep -E "error:" /tmp/xcode.log | head -n 20 | while IFS= read -r line; do echo "::error::$line"; done
+              exit 1
+            }
       - name: Package macOS & iOS release archives
         run: |
           mkdir -p dist /tmp/rb.iconset
