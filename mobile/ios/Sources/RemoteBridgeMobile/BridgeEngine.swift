@@ -26,6 +26,12 @@ private final class EngineBox: @unchecked Sendable {
     #endif
 }
 
+/// Sendable weak reference wrapper for Swift 6.0 strict concurrency callbacks.
+private final class WeakBox<T: AnyObject>: @unchecked Sendable {
+    weak var value: T?
+    init(_ value: T) { self.value = value }
+}
+
 /// Thread-safe task container so `@MainActor` `BridgeViewModel.deinit` stays strictly `nonisolated` in Swift 6.0+.
 private final class TaskBag: @unchecked Sendable {
     private let lock = NSLock()
@@ -247,6 +253,7 @@ final class BridgeViewModel: ObservableObject {
 
     func startScreenShare() {
         let box = self.engineBox
+        let weakSelf = WeakBox(self)
         screenStreamer.start(
             onFrame: { width, height, jpeg in
                 #if canImport(RemoteBridgeMobileFFI)
@@ -260,10 +267,10 @@ final class BridgeViewModel: ObservableObject {
                 _ = (box, width, height, jpeg)
                 #endif
             },
-            onResult: { [weak self] active, msg in
+            onResult: { active, msg in
                 Task { @MainActor in
-                    self?.isScreenSharing = active
-                    self?.bannerMessage = msg
+                    weakSelf.value?.isScreenSharing = active
+                    weakSelf.value?.bannerMessage = msg
                 }
             }
         )
@@ -350,21 +357,20 @@ final class BridgeViewModel: ObservableObject {
         bannerMessage = "Connecting to \(target)..."
 
         let box = self.engineBox
-        Task.detached { [weak self] in
-            let raw = box.ptr.flatMap { p in
-                Self.takeCString(rb_connect(p, target, token, fp, trust, cMode, ctrlMode))
-            } ?? "{\"ok\":false,\"error\":\"Engine unavailable\"}"
-
+        Task { @MainActor [weak self] in
+            let raw = await Task.detached {
+                box.ptr.flatMap { p in
+                    BridgeViewModel.takeCString(rb_connect(p, target, token, fp, trust, cMode, ctrlMode))
+                } ?? "{\"ok\":false,\"error\":\"Engine unavailable\"}"
+            }.value
+            guard let self else { return }
             let env = try? JSONDecoder().decode(FfiEnvelope<String>.self, from: Data(raw.utf8))
-            await MainActor.run {
-                guard let self else { return }
-                self.isBusy = false
-                if let env, env.ok {
-                    self.bannerMessage = env.data ?? "Connected"
-                    if ctrlMode { self.refreshClients() }
-                } else {
-                    self.bannerMessage = "Error: \(env?.error ?? raw)"
-                }
+            self.isBusy = false
+            if let env, env.ok {
+                self.bannerMessage = env.data ?? "Connected"
+                if ctrlMode { self.refreshClients() }
+            } else {
+                self.bannerMessage = "Error: \(env?.error ?? raw)"
             }
         }
         #else
@@ -391,20 +397,20 @@ final class BridgeViewModel: ObservableObject {
     func refreshClients() {
         #if canImport(RemoteBridgeMobileFFI)
         let box = self.engineBox
-        Task.detached { [weak self] in
-            guard let ptr = box.ptr,
-                  let raw = Self.takeCString(rb_list_clients_json(ptr)) else { return }
+        Task { @MainActor [weak self] in
+            let rawOpt = await Task.detached { () -> String? in
+                guard let ptr = box.ptr else { return nil }
+                return BridgeViewModel.takeCString(rb_list_clients_json(ptr))
+            }.value
+            guard let self, let raw = rawOpt else { return }
             let env = try? JSONDecoder().decode(FfiEnvelope<[RemoteClient]>.self, from: Data(raw.utf8))
-            await MainActor.run {
-                guard let self else { return }
-                if let env, env.ok, let list = env.data {
-                    self.clients = list
-                    if self.selectedClientId == nil, let first = list.first {
-                        self.selectedClientId = first.id
-                    }
-                } else {
-                    self.bannerMessage = "List devices failed: \(env?.error ?? raw)"
+            if let env, env.ok, let list = env.data {
+                self.clients = list
+                if self.selectedClientId == nil, let first = list.first {
+                    self.selectedClientId = first.id
                 }
+            } else {
+                self.bannerMessage = "List devices failed: \(env?.error ?? raw)"
             }
         }
         #endif
@@ -419,15 +425,16 @@ final class BridgeViewModel: ObservableObject {
     func sendPower(targetId: String, action: String) {
         #if canImport(RemoteBridgeMobileFFI)
         let box = self.engineBox
-        Task.detached { [weak self] in
-            guard let ptr = box.ptr,
-                  let raw = Self.takeCString(rb_send_power(ptr, targetId, action)) else { return }
+        Task { @MainActor [weak self] in
+            let rawOpt = await Task.detached { () -> String? in
+                guard let ptr = box.ptr else { return nil }
+                return BridgeViewModel.takeCString(rb_send_power(ptr, targetId, action))
+            }.value
+            guard let self, let raw = rawOpt else { return }
             let env = try? JSONDecoder().decode(FfiEnvelope<String>.self, from: Data(raw.utf8))
-            await MainActor.run {
-                self?.bannerMessage = (env?.ok == true)
-                    ? (env?.data ?? "Power command sent")
-                    : "Power failed: \(env?.error ?? raw)"
-            }
+            self.bannerMessage = (env?.ok == true)
+                ? (env?.data ?? "Power command sent")
+                : "Power failed: \(env?.error ?? raw)"
         }
         #endif
     }
@@ -436,15 +443,16 @@ final class BridgeViewModel: ObservableObject {
         selectedClientId = targetId
         #if canImport(RemoteBridgeMobileFFI)
         let box = self.engineBox
-        Task.detached { [weak self] in
-            guard let ptr = box.ptr,
-                  let raw = Self.takeCString(rb_rdp_open(ptr, targetId)) else { return }
+        Task { @MainActor [weak self] in
+            let rawOpt = await Task.detached { () -> String? in
+                guard let ptr = box.ptr else { return nil }
+                return BridgeViewModel.takeCString(rb_rdp_open(ptr, targetId))
+            }.value
+            guard let self, let raw = rawOpt else { return }
             let env = try? JSONDecoder().decode(FfiEnvelope<String>.self, from: Data(raw.utf8))
-            await MainActor.run {
-                self?.bannerMessage = (env?.ok == true)
-                    ? "Remote Desktop started"
-                    : "RDP failed: \(env?.error ?? raw)"
-            }
+            self.bannerMessage = (env?.ok == true)
+                ? "Remote Desktop started"
+                : "RDP failed: \(env?.error ?? raw)"
         }
         #endif
     }
@@ -525,15 +533,16 @@ final class BridgeViewModel: ObservableObject {
         terminalText = ""
         #if canImport(RemoteBridgeMobileFFI)
         let box = self.engineBox
-        Task.detached { [weak self] in
-            guard let ptr = box.ptr,
-                  let raw = Self.takeCString(rb_terminal_open(ptr, targetId)) else { return }
+        Task { @MainActor [weak self] in
+            let rawOpt = await Task.detached { () -> String? in
+                guard let ptr = box.ptr else { return nil }
+                return BridgeViewModel.takeCString(rb_terminal_open(ptr, targetId))
+            }.value
+            guard let self, let raw = rawOpt else { return }
             let env = try? JSONDecoder().decode(FfiEnvelope<String>.self, from: Data(raw.utf8))
-            await MainActor.run {
-                self?.bannerMessage = (env?.ok == true)
-                    ? "Terminal session opened"
-                    : "Terminal failed: \(env?.error ?? raw)"
-            }
+            self.bannerMessage = (env?.ok == true)
+                ? "Terminal session opened"
+                : "Terminal failed: \(env?.error ?? raw)"
         }
         #endif
     }
@@ -543,14 +552,15 @@ final class BridgeViewModel: ObservableObject {
         guard !trimmed.isEmpty else { return }
         #if canImport(RemoteBridgeMobileFFI)
         let box = self.engineBox
-        Task.detached { [weak self] in
-            guard let ptr = box.ptr,
-                  let raw = Self.takeCString(rb_terminal_send(ptr, trimmed)) else { return }
+        Task { @MainActor [weak self] in
+            let rawOpt = await Task.detached { () -> String? in
+                guard let ptr = box.ptr else { return nil }
+                return BridgeViewModel.takeCString(rb_terminal_send(ptr, trimmed))
+            }.value
+            guard let self, let raw = rawOpt else { return }
             let env = try? JSONDecoder().decode(FfiEnvelope<Bool>.self, from: Data(raw.utf8))
             if env?.ok != true {
-                await MainActor.run {
-                    self?.bannerMessage = "Terminal error: \(env?.error ?? raw)"
-                }
+                self.bannerMessage = "Terminal error: \(env?.error ?? raw)"
             }
         }
         #endif
@@ -581,19 +591,19 @@ final class BridgeViewModel: ObservableObject {
         let pathToLoad = relPath ?? currentRemotePath
         #if canImport(RemoteBridgeMobileFFI)
         let box = self.engineBox
-        Task.detached { [weak self] in
-            guard let ptr = box.ptr,
-                  let raw = Self.takeCString(rb_list_remote_files_json(ptr, targetId, pathToLoad)) else { return }
+        Task { @MainActor [weak self] in
+            let rawOpt = await Task.detached { () -> String? in
+                guard let ptr = box.ptr else { return nil }
+                return BridgeViewModel.takeCString(rb_list_remote_files_json(ptr, targetId, pathToLoad))
+            }.value
+            guard let self, let raw = rawOpt else { return }
             let env = try? JSONDecoder().decode(FfiEnvelope<FileListEnumPayload>.self, from: Data(raw.utf8))
-            await MainActor.run {
-                guard let self else { return }
-                if let okPayload = env?.data?.Ok {
-                    self.currentRemotePath = okPayload.rel_path
-                    self.remoteFiles = okPayload.entries
-                } else {
-                    let errMsg = env?.data?.Err ?? env?.error ?? raw
-                    self.bannerMessage = "Files failed: \(errMsg)"
-                }
+            if let okPayload = env?.data?.Ok {
+                self.currentRemotePath = okPayload.rel_path
+                self.remoteFiles = okPayload.entries
+            } else {
+                let errMsg = env?.data?.Err ?? env?.error ?? raw
+                self.bannerMessage = "Files failed: \(errMsg)"
             }
         }
         #endif
@@ -606,18 +616,19 @@ final class BridgeViewModel: ObservableObject {
         bannerMessage = "Downloading \(entry.name)..."
         #if canImport(RemoteBridgeMobileFFI)
         let box = self.engineBox
-        Task.detached { [weak self] in
-            guard let ptr = box.ptr,
-                  let raw = Self.takeCString(rb_download_remote_file(ptr, targetId, rel, dest.path)) else { return }
+        let entryName = entry.name
+        Task { @MainActor [weak self] in
+            let rawOpt = await Task.detached { () -> String? in
+                guard let ptr = box.ptr else { return nil }
+                return BridgeViewModel.takeCString(rb_download_remote_file(ptr, targetId, rel, dest.path))
+            }.value
+            guard let self, let raw = rawOpt else { return }
             let env = try? JSONDecoder().decode(FfiEnvelope<UInt64>.self, from: Data(raw.utf8))
-            await MainActor.run {
-                guard let self else { return }
-                if let env, env.ok, let bytes = env.data {
-                    self.lastDownloadedFileURL = dest
-                    self.bannerMessage = "Downloaded \(entry.name) (\(formatByteSize(bytes)))"
-                } else {
-                    self.bannerMessage = "Download failed: \(env?.error ?? raw)"
-                }
+            if let env, env.ok, let bytes = env.data {
+                self.lastDownloadedFileURL = dest
+                self.bannerMessage = "Downloaded \(entryName) (\(formatByteSize(bytes)))"
+            } else {
+                self.bannerMessage = "Download failed: \(env?.error ?? raw)"
             }
         }
         #endif
@@ -643,19 +654,19 @@ final class BridgeViewModel: ObservableObject {
         bannerMessage = "Uploading \(tempCopy.lastPathComponent)..."
         #if canImport(RemoteBridgeMobileFFI)
         let box = self.engineBox
-        Task.detached { [weak self] in
-            defer { try? FileManager.default.removeItem(at: tempCopy) }
-            guard let ptr = box.ptr,
-                  let raw = Self.takeCString(rb_upload_remote_file(ptr, targetId, relDir, tempCopy.path)) else { return }
+        Task { @MainActor [weak self] in
+            let rawOpt = await Task.detached { () -> String? in
+                defer { try? FileManager.default.removeItem(at: tempCopy) }
+                guard let ptr = box.ptr else { return nil }
+                return BridgeViewModel.takeCString(rb_upload_remote_file(ptr, targetId, relDir, tempCopy.path))
+            }.value
+            guard let self, let raw = rawOpt else { return }
             let env = try? JSONDecoder().decode(FfiEnvelope<String>.self, from: Data(raw.utf8))
-            await MainActor.run {
-                guard let self else { return }
-                if let env, env.ok {
-                    self.bannerMessage = env.data ?? "Uploaded"
-                    self.loadRemoteFiles(relPath: relDir)
-                } else {
-                    self.bannerMessage = "Upload failed: \(env?.error ?? raw)"
-                }
+            if let env, env.ok {
+                self.bannerMessage = env.data ?? "Uploaded"
+                self.loadRemoteFiles(relPath: relDir)
+            } else {
+                self.bannerMessage = "Upload failed: \(env?.error ?? raw)"
             }
         }
         #else
