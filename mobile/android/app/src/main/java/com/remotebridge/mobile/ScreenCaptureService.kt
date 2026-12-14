@@ -84,7 +84,7 @@ class ScreenCaptureService : Service() {
         val notification = Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("Remote Bridge")
             .setContentText("Sharing phone screen to Remote Bridge Server")
-            .setSmallIcon(android.R.drawable.ic_menu_view)
+            .setSmallIcon(R.drawable.ic_notification)
             .setOngoing(true)
             .build()
 

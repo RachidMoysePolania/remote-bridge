@@ -69,13 +69,48 @@ jobs:
             build
       - name: Package macOS & iOS release archives
         run: |
-          mkdir -p dist
-          tar -czf dist/remote-bridge-server-macos-arm64.tar.gz -C target/aarch64-apple-darwin/release server
-          tar -czf dist/remote-bridge-client-macos-arm64.tar.gz -C target/aarch64-apple-darwin/release client
+          mkdir -p dist /tmp/rb.iconset
+          for sz in 16 32 128 256 512; do
+            sips -z $sz $sz assets/icon_1024.png --out "/tmp/rb.iconset/icon_${sz}x${sz}.png" >/dev/null
+            sz2=$((sz * 2))
+            sips -z $sz2 $sz2 assets/icon_1024.png --out "/tmp/rb.iconset/icon_${sz}x${sz}@2x.png" >/dev/null
+          done
+          iconutil -c icns /tmp/rb.iconset -o /tmp/AppIcon.icns
+
+          make_macos_bundle() {
+            local arch="$1" bin="$2" app_name="$3" bundle_id="$4" target_dir="$5"
+            local stage="/tmp/stage-${bin}-${arch}"
+            rm -rf "$stage"
+            mkdir -p "$stage/${app_name}.app/Contents/MacOS" "$stage/${app_name}.app/Contents/Resources"
+            cp "${target_dir}/${bin}" "$stage/${bin}"
+            cp "${target_dir}/${bin}" "$stage/${app_name}.app/Contents/MacOS/${bin}"
+            cp /tmp/AppIcon.icns "$stage/${app_name}.app/Contents/Resources/AppIcon.icns"
+            cat <<PLIST > "$stage/${app_name}.app/Contents/Info.plist"
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleExecutable</key><string>${bin}</string>
+            <key>CFBundleIdentifier</key><string>${bundle_id}</string>
+            <key>CFBundleName</key><string>${app_name}</string>
+            <key>CFBundleIconFile</key><string>AppIcon</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleVersion</key><string>1</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          PLIST
+            tar -czf "dist/remote-bridge-${bin}-macos-${arch}.tar.gz" -C "$stage" "${bin}" "${app_name}.app"
+          }
+
+          make_macos_bundle arm64 server "Remote Bridge Server" "com.remotebridge.server" target/aarch64-apple-darwin/release
+          make_macos_bundle arm64 client "Remote Bridge Client" "com.remotebridge.client" target/aarch64-apple-darwin/release
           tar -czf dist/remote-bridge-relay-macos-arm64.tar.gz -C target/aarch64-apple-darwin/release relay
-          tar -czf dist/remote-bridge-server-macos-x86_64.tar.gz -C target/x86_64-apple-darwin/release server
-          tar -czf dist/remote-bridge-client-macos-x86_64.tar.gz -C target/x86_64-apple-darwin/release client
+
+          make_macos_bundle x86_64 server "Remote Bridge Server" "com.remotebridge.server" target/x86_64-apple-darwin/release
+          make_macos_bundle x86_64 client "Remote Bridge Client" "com.remotebridge.client" target/x86_64-apple-darwin/release
           tar -czf dist/remote-bridge-relay-macos-x86_64.tar.gz -C target/x86_64-apple-darwin/release relay
+
           (cd mobile/ios/Frameworks && zip -r ../../../dist/remote-bridge-ios-xcframework.zip RemoteBridgeMobileFFI.xcframework)
           tar -czf dist/remote-bridge-ios-swift-package.tar.gz \
             --exclude='mobile/ios/.derived' \
@@ -110,9 +145,33 @@ jobs:
         run: cargo build --release -p server -p client -p relay
       - name: Package Linux release archives
         run: |
-          mkdir -p dist
-          tar -czf dist/remote-bridge-server-linux-x64.tar.gz -C target/release server
-          tar -czf dist/remote-bridge-client-linux-x64.tar.gz -C target/release client
+          mkdir -p dist /tmp/linux-server /tmp/linux-client
+          cp target/release/server /tmp/linux-server/server
+          cp assets/icon.png /tmp/linux-server/remote-bridge.png
+          cp assets/icon.svg /tmp/linux-server/remote-bridge.svg
+          cat <<DESKTOP > /tmp/linux-server/remote-bridge-server.desktop
+          [Desktop Entry]
+          Type=Application
+          Name=Remote Bridge Server
+          Exec=server
+          Icon=remote-bridge
+          Categories=Network;RemoteAccess;
+          DESKTOP
+          tar -czf dist/remote-bridge-server-linux-x64.tar.gz -C /tmp/linux-server server remote-bridge.png remote-bridge.svg remote-bridge-server.desktop
+
+          cp target/release/client /tmp/linux-client/client
+          cp assets/icon.png /tmp/linux-client/remote-bridge.png
+          cp assets/icon.svg /tmp/linux-client/remote-bridge.svg
+          cat <<DESKTOP > /tmp/linux-client/remote-bridge-client.desktop
+          [Desktop Entry]
+          Type=Application
+          Name=Remote Bridge Client
+          Exec=client auto
+          Icon=remote-bridge
+          Categories=Network;RemoteAccess;
+          DESKTOP
+          tar -czf dist/remote-bridge-client-linux-x64.tar.gz -C /tmp/linux-client client remote-bridge.png remote-bridge.svg remote-bridge-client.desktop
+
           tar -czf dist/remote-bridge-relay-linux-x64.tar.gz -C target/release relay
       - uses: actions/upload-artifact@v4
         with:
