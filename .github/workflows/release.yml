@@ -124,7 +124,7 @@ jobs:
           gradle-version: "8.10.2"
       - name: Build Android APK
         working-directory: mobile/android
-        run: gradle assembleDebug --no-daemon
+        run: gradle assembleDebug --no-daemon || gradle assembleDebug --no-daemon
       - name: Stage Android APK
         run: |
           mkdir -p dist

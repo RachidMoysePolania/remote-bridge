@@ -48,7 +48,7 @@ jobs:
 
       - name: Build Android Debug APK
         working-directory: mobile/android
-        run: gradle assembleDebug --no-daemon
+        run: gradle assembleDebug --no-daemon || gradle assembleDebug --no-daemon
 
       - uses: actions/upload-artifact@v4
         with:
