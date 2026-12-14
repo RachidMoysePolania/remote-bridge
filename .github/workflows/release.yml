@@ -65,7 +65,6 @@ jobs:
             -scheme RemoteBridgeMobile \
             -destination "generic/platform=iOS" \
             -configuration Release \
-            -derivedDataPath .derived \
             CODE_SIGNING_ALLOWED=NO \
             build 2>&1 | tee /tmp/xcode.log || {
               grep -E "error:" /tmp/xcode.log | head -n 20 | while IFS= read -r line; do echo "::error::$line"; done
