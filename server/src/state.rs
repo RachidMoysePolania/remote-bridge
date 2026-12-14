@@ -106,8 +106,92 @@ pub struct PendingApproval {
     pub decision_tx: oneshot::Sender<bool>,
 }
 
+#[derive(Clone, Debug)]
+pub enum ReverseTarget {
+    /// Forward incoming client connections to a local TCP port on the Server host
+    LocalServerPort(u16),
+    /// Device-to-Device TCP Port Forward: Device A listen_port -> Device B remote_host:remote_port
+    PeerPort {
+        target_client_id: Uuid,
+        remote_host: String,
+        remote_port: u16,
+    },
+    /// Device-to-Device SOCKS5 Proxy: Device A listen_port -> SOCKS5 egress via Device B
+    PeerSocksProxy { target_client_id: Uuid },
+}
+
+#[derive(Clone)]
+pub struct PeerBridgeEntry {
+    pub id: u64,
+    pub listen_client_id: Uuid,
+    pub listen_hostname: String,
+    pub listen_port: u16,
+    pub target_client_id: Uuid,
+    pub target_hostname: String,
+    pub kind: protocol::PeerBridgeKind,
+    pub shutdown_tx: watch::Sender<bool>,
+}
+
+#[derive(Clone)]
+pub struct PeerBridgeManager {
+    pub entries: Arc<DashMap<u64, PeerBridgeEntry>>,
+    next_id: Arc<AtomicU64>,
+}
+
+impl PeerBridgeManager {
+    pub fn new() -> Self {
+        Self {
+            entries: Arc::new(DashMap::new()),
+            next_id: Arc::new(AtomicU64::new(10_000)),
+        }
+    }
+
+    pub fn alloc_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn list_summaries(&self) -> Vec<protocol::PeerBridgeSummary> {
+        let mut out: Vec<protocol::PeerBridgeSummary> = self
+            .entries
+            .iter()
+            .map(|e| {
+                let v = e.value();
+                protocol::PeerBridgeSummary {
+                    id: v.id,
+                    listen_client_id: v.listen_client_id,
+                    listen_hostname: v.listen_hostname.clone(),
+                    listen_port: v.listen_port,
+                    target_client_id: v.target_client_id,
+                    target_hostname: v.target_hostname.clone(),
+                    kind: v.kind.clone(),
+                }
+            })
+            .collect();
+        out.sort_by_key(|b| b.id);
+        out
+    }
+
+    pub fn stop(&self, id: u64) -> Option<PeerBridgeEntry> {
+        let (_, entry) = self.entries.remove(&id)?;
+        let _ = entry.shutdown_tx.send(true);
+        Some(entry)
+    }
+
+    pub fn stop_for_client(&self, client_id: Uuid) {
+        let to_remove: Vec<u64> = self
+            .entries
+            .iter()
+            .filter(|e| e.listen_client_id == client_id || e.target_client_id == client_id)
+            .map(|e| *e.key())
+            .collect();
+        for id in to_remove {
+            self.stop(id);
+        }
+    }
+}
+
 pub type PendingRegistry = Arc<DashMap<Uuid, PendingApproval>>;
-pub type ReverseTargetMap = Arc<DashMap<u64, u16>>;
+pub type ReverseTargetMap = Arc<DashMap<u64, ReverseTarget>>;
 
 #[derive(Clone)]
 pub struct ClientSession {

@@ -883,7 +883,7 @@ impl Render for RemoteDesktopWindow {
     }
 }
 
-fn map_gpui_special_key(key_name: &str) -> Option<SpecialKey> {
+pub fn map_gpui_special_key(key_name: &str) -> Option<SpecialKey> {
     match key_name.to_lowercase().as_str() {
         "enter" | "return" => Some(SpecialKey::Return),
         "backspace" => Some(SpecialKey::Backspace),

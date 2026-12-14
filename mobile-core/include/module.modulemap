@@ -1,0 +1,4 @@
+module RemoteBridgeMobileFFI {
+    header "remote_bridge_mobile.h"
+    export *
+}

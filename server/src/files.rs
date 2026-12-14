@@ -1,7 +1,10 @@
 use crate::{
-    net::{download_file_over_quic, list_remote_files, upload_files_to_dir_over_quic},
+    net::{
+        copy_file_between_clients, download_file_over_quic, list_remote_files,
+        upload_files_to_dir_over_quic,
+    },
     os::{mono_font_name, system_font_name},
-    state::{format_bytes, ActivityLog},
+    state::{format_bytes, ActivityLog, ClientRegistry},
 };
 use gpui::{
     div, prelude::*, px, rgb, Context, IntoElement, PathPromptOptions, Render, SharedString, Window,
@@ -13,6 +16,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+use uuid::Uuid;
 
 struct FilesState {
     rel_path: String,
@@ -23,9 +27,12 @@ struct FilesState {
 
 /// Ventana dedicada para explorar carpetas remotas y transferir archivos por QUIC directo (sin límite de 50 MB)
 pub struct RemoteFilesWindow {
+    client_id: Uuid,
     hostname: String,
     os: String,
     conn: Connection,
+    registry: ClientRegistry,
+    selected_peer: Option<Uuid>,
     tokio_handle: tokio::runtime::Handle,
     activity: ActivityLog,
     state: Arc<Mutex<FilesState>>,
@@ -36,6 +43,7 @@ impl RemoteFilesWindow {
     pub fn new(
         info: ClientInfo,
         conn: Connection,
+        registry: ClientRegistry,
         tokio_handle: tokio::runtime::Handle,
         activity: ActivityLog,
         cx: &mut Context<Self>,
@@ -74,10 +82,18 @@ impl RemoteFilesWindow {
         })
         .detach();
 
+        let selected_peer = registry
+            .iter()
+            .find(|e| *e.key() != info.id)
+            .map(|e| *e.key());
+
         let view = Self {
+            client_id: info.id,
             hostname: info.hostname,
             os: info.os,
             conn,
+            registry,
+            selected_peer,
             tokio_handle,
             activity,
             state,
@@ -222,10 +238,85 @@ impl RemoteFilesWindow {
         })
         .detach();
     }
+
+    fn copy_entry_to_peer(&self, filename: String, dest_id: Uuid, cx: &mut Context<Self>) {
+        let Some((dest_conn, dest_host)) = self
+            .registry
+            .get(&dest_id)
+            .map(|e| (e.conn.clone(), e.info.hostname.clone()))
+        else {
+            if let Ok(mut st) = self.state.lock() {
+                st.status = "El dispositivo destino ya no está conectado.".to_string();
+            }
+            cx.notify();
+            return;
+        };
+
+        let cur = self
+            .state
+            .lock()
+            .map(|s| s.rel_path.clone())
+            .unwrap_or_default();
+        let rel_file = if cur.is_empty() {
+            filename.clone()
+        } else {
+            format!("{}/{}", cur, filename)
+        };
+
+        let src_conn = self.conn.clone();
+        let src_host = self.hostname.clone();
+        let status_out = self.async_status.clone();
+        let activity = self.activity.clone();
+
+        if let Ok(mut st) = self.state.lock() {
+            st.status = format!("Iniciando copia {} → {}...", filename, dest_host);
+        }
+        cx.notify();
+
+        self.tokio_handle.spawn(async move {
+            if let Err(e) = copy_file_between_clients(
+                src_conn,
+                src_host,
+                rel_file,
+                dest_conn,
+                dest_host.clone(),
+                String::new(),
+                status_out.clone(),
+                activity,
+            )
+            .await
+            {
+                if let Ok(mut st) = status_out.lock() {
+                    *st = Some(format!("Error copiando a {}: {}", dest_host, e));
+                }
+            }
+        });
+    }
 }
 
 impl Render for RemoteFilesWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut peers: Vec<(Uuid, String)> = self
+            .registry
+            .iter()
+            .filter(|e| *e.key() != self.client_id)
+            .map(|e| (*e.key(), e.info.hostname.clone()))
+            .collect();
+        peers.sort_by(|a, b| a.1.cmp(&b.1));
+
+        if let Some(sel) = self.selected_peer {
+            if !peers.iter().any(|(id, _)| *id == sel) {
+                self.selected_peer = peers.first().map(|(id, _)| *id);
+            }
+        } else {
+            self.selected_peer = peers.first().map(|(id, _)| *id);
+        }
+        let target_peer = self.selected_peer.and_then(|id| {
+            peers
+                .iter()
+                .find(|(pid, _)| *pid == id)
+                .map(|(pid, name)| (*pid, name.clone()))
+        });
         let (rel_path, entries, loading, status) = self
             .state
             .lock()
@@ -347,6 +438,47 @@ impl Render for RemoteFilesWindow {
                             ),
                     ),
             )
+            .when(!peers.is_empty(), |this| {
+                let selected_id = self.selected_peer;
+                this.child(
+                    div()
+                        .w_full()
+                        .px_4()
+                        .py_2()
+                        .bg(rgb(0x111116))
+                        .border_b_1()
+                        .border_color(rgb(0x27272a))
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xa1a1aa))
+                                .child("Copiar directo a otro dispositivo:"),
+                        )
+                        .children(peers.into_iter().map(|(pid, pname)| {
+                            let active = selected_id == Some(pid);
+                            div()
+                                .id(SharedString::from(format!("peer-dst-{}", pid)))
+                                .px_2()
+                                .py_0p5()
+                                .rounded_md()
+                                .bg(if active { rgb(0x0284c7) } else { rgb(0x27272a) })
+                                .hover(|s| s.bg(if active { rgb(0x0369a1) } else { rgb(0x3f3f46) }))
+                                .cursor_pointer()
+                                .text_xs()
+                                .text_color(rgb(0xffffff))
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.selected_peer = Some(pid);
+                                    cx.notify();
+                                }))
+                                .child(pname)
+                        })),
+                )
+            })
             .child(
                 div()
                     .id("files-list-scroll")
@@ -425,7 +557,34 @@ impl Render for RemoteFilesWindow {
                                             } else {
                                                 rgb(0xa1a1aa)
                                             })
-                                            .child(if is_dir { "DIR" } else { "FILE" }),
+                                            .when_some(
+                                        if !is_dir { target_peer.clone() } else { None },
+                                        |this, (dst_id, dst_name)| {
+                                            let fname = name.clone();
+                                            this.child(
+                                                div()
+                                                    .id(SharedString::from(format!("cp-peer-{}", idx)))
+                                                    .px_2p5()
+                                                    .py_1()
+                                                    .rounded_md()
+                                                    .bg(rgb(0x0284c7))
+                                                    .hover(|s| s.bg(rgb(0x0369a1)))
+                                                    .cursor_pointer()
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(0xffffff))
+                                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                                        view.copy_entry_to_peer(
+                                                            fname.clone(),
+                                                            dst_id,
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .child(format!("Copiar → {}", dst_name)),
+                                            )
+                                        },
+                                    )
+                                    .child(if is_dir { "DIR" } else { "FILE" }),
                                     )
                                     .child(
                                         div()
@@ -453,6 +612,33 @@ impl Render for RemoteFilesWindow {
                                                 .child(format_bytes(entry.size)),
                                         )
                                     })
+                                    .when_some(
+                                        if !is_dir { target_peer.clone() } else { None },
+                                        |this, (dst_id, dst_name)| {
+                                            let fname = name.clone();
+                                            this.child(
+                                                div()
+                                                    .id(SharedString::from(format!("cp-peer-{}", idx)))
+                                                    .px_2p5()
+                                                    .py_1()
+                                                    .rounded_md()
+                                                    .bg(rgb(0x0284c7))
+                                                    .hover(|s| s.bg(rgb(0x0369a1)))
+                                                    .cursor_pointer()
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(0xffffff))
+                                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                                        view.copy_entry_to_peer(
+                                                            fname.clone(),
+                                                            dst_id,
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .child(format!("Copiar → {}", dst_name)),
+                                            )
+                                        },
+                                    )
                                     .child(if is_dir {
                                         div()
                                             .id(SharedString::from(format!("open-dir-{}", idx)))

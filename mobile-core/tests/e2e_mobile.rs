@@ -1,0 +1,372 @@
+use mobile_core::engine::MobileBridgeEngine;
+use protocol::{
+    ClipboardMessage, ControlMessage, ControllerRequest, ControllerResponse, FileDownloadMeta,
+    FileEntry, FileListResponse, FileUploadAck, PowerCommand, RemoteClientSummary, StreamRequest,
+    SystemTelemetry, TerminalInput, TerminalOutput, VideoFrame, PROTOCOL_VERSION,
+};
+use quinn::{Endpoint, ServerConfig};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+use uuid::Uuid;
+
+fn make_test_server_endpoint() -> (Endpoint, SocketAddr, String) {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let cert_der = CertificateDer::from(cert.cert.der().to_vec());
+    let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()));
+    let fp = protocol::cert_fingerprint_sha256(cert_der.as_ref());
+
+    let tls = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key_der)
+        .unwrap();
+    let server_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
+    let server_cfg = ServerConfig::with_crypto(Arc::new(server_crypto));
+
+    let ep = Endpoint::server(server_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = ep.local_addr().unwrap();
+    (ep, addr, fp)
+}
+
+#[test]
+fn mobile_client_and_controller_e2e_roundtrip() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let (ep, addr, fp) = rt.block_on(async { make_test_server_endpoint() });
+    let dummy_pc_id = Uuid::new_v4();
+    let expected_token = "secret-mobile-token".to_string();
+
+    // Prepare temp workspace for mobile-core
+    let tmp = std::env::temp_dir().join(format!("rb_mobile_e2e_{}", Uuid::new_v4()));
+    let data_dir = tmp.join("data");
+    let shared_dir = tmp.join("shared");
+    std::fs::create_dir_all(&shared_dir).unwrap();
+    std::fs::write(shared_dir.join("phone_note.txt"), b"hello-from-phone").unwrap();
+
+    // Spawn mock Remote Bridge Server handling BOTH Mobile Client & Mobile Controller connections
+    let srv_token = expected_token.clone();
+    let server_task = rt.spawn(async move {
+        let mut client_checked = false;
+        let mut controller_checked = false;
+
+        for _ in 0..2 {
+            let Some(inc) = ep.accept().await else { break };
+            let conn = inc.await.unwrap();
+            let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+            let mb = recv.read_to_end(4096).await.unwrap();
+            let msg: ControlMessage = bincode::deserialize(&mb).unwrap();
+
+            match msg {
+                ControlMessage::RegisterV2 { protocol_version, info, token } => {
+                    assert_eq!(protocol_version, PROTOCOL_VERSION);
+                    assert_eq!(info.os, "android");
+                    assert_eq!(token.as_deref(), Some(srv_token.as_str()));
+                    let ok = bincode::serialize(&ControlMessage::Registered { assigned_session: 1 }).unwrap();
+                    send.write_all(&ok).await.unwrap();
+                    send.finish().unwrap();
+
+                    // 1) Request Telemetry from phone
+                    {
+                        let (mut s, mut r) = conn.open_bi().await.unwrap();
+                        let req = bincode::serialize(&StreamRequest::Telemetry).unwrap();
+                        s.write_all(&(req.len() as u32).to_be_bytes()).await.unwrap();
+                        s.write_all(&req).await.unwrap();
+                        s.finish().unwrap();
+                        let mut l = [0u8; 4];
+                        r.read_exact(&mut l).await.unwrap();
+                        let mut b = vec![0u8; u32::from_be_bytes(l) as usize];
+                        r.read_exact(&mut b).await.unwrap();
+                        let tel: SystemTelemetry = bincode::deserialize(&b).unwrap();
+                        assert_eq!(tel.battery_percent, Some(87));
+                        assert_eq!(tel.charging, Some(true));
+                    }
+
+                    // 2) Request FileList from phone shared folder
+                    {
+                        let (mut s, mut r) = conn.open_bi().await.unwrap();
+                        let req = bincode::serialize(&StreamRequest::FileList {
+                            rel_path: String::new(),
+                        })
+                        .unwrap();
+                        s.write_all(&(req.len() as u32).to_be_bytes()).await.unwrap();
+                        s.write_all(&req).await.unwrap();
+                        s.finish().unwrap();
+                        let mut l = [0u8; 4];
+                        r.read_exact(&mut l).await.unwrap();
+                        let mut b = vec![0u8; u32::from_be_bytes(l) as usize];
+                        r.read_exact(&mut b).await.unwrap();
+                        match bincode::deserialize::<FileListResponse>(&b).unwrap() {
+                            FileListResponse::Ok { entries, .. } => {
+                                assert!(entries.iter().any(|e| e.name == "phone_note.txt"));
+                            }
+                            other => panic!("unexpected FileListResponse: {:?}", other),
+                        }
+                    }
+
+                    // 3) Request FileDownload from phone
+                    {
+                        let (mut s, mut r) = conn.open_bi().await.unwrap();
+                        let req = bincode::serialize(&StreamRequest::FileDownload {
+                            rel_path: "phone_note.txt".to_string(),
+                        })
+                        .unwrap();
+                        s.write_all(&(req.len() as u32).to_be_bytes()).await.unwrap();
+                        s.write_all(&req).await.unwrap();
+                        s.finish().unwrap();
+                        let mut l = [0u8; 4];
+                        r.read_exact(&mut l).await.unwrap();
+                        let mut b = vec![0u8; u32::from_be_bytes(l) as usize];
+                        r.read_exact(&mut b).await.unwrap();
+                        match bincode::deserialize::<FileDownloadMeta>(&b).unwrap() {
+                            FileDownloadMeta::Ok { size, .. } => assert_eq!(size, 16),
+                            other => panic!("unexpected download meta: {:?}", other),
+                        }
+                        let data = r.read_to_end(1024).await.unwrap();
+                        assert_eq!(&data, b"hello-from-phone");
+                    }
+
+                    // 4) Push clipboard to phone
+                    {
+                        let (mut s, _r) = conn.open_bi().await.unwrap();
+                        let req = bincode::serialize(&StreamRequest::ClipboardSync).unwrap();
+                        s.write_all(&(req.len() as u32).to_be_bytes()).await.unwrap();
+                        s.write_all(&req).await.unwrap();
+                        let cb = bincode::serialize(&ClipboardMessage::Text("from-pc".into())).unwrap();
+                        s.write_all(&(cb.len() as u32).to_be_bytes()).await.unwrap();
+                        s.write_all(&cb).await.unwrap();
+                        let _ = s.finish();
+                        let _ = s.stopped().await;
+                    }
+
+                    client_checked = true;
+                }
+                ControlMessage::RegisterController { protocol_version, token, .. } => {
+                    assert_eq!(protocol_version, PROTOCOL_VERSION);
+                    assert_eq!(token, srv_token);
+                    let ok = bincode::serialize(&ControlMessage::Registered { assigned_session: 1 }).unwrap();
+                    send.write_all(&ok).await.unwrap();
+                    send.finish().unwrap();
+
+                    let c = conn.clone();
+                    tokio::spawn(async move {
+                        while let Ok((mut s, mut r)) = c.accept_bi().await {
+                            let mut rl = [0u8; 4];
+                            if r.read_exact(&mut rl).await.is_err() {
+                                break;
+                            }
+                            let mut rb = vec![0u8; u32::from_be_bytes(rl) as usize];
+                            r.read_exact(&mut rb).await.unwrap();
+                            let req: ControllerRequest = bincode::deserialize(&rb).unwrap();
+
+                            match req {
+                                ControllerRequest::ListClients => {
+                                    let resp = ControllerResponse::Clients(vec![RemoteClientSummary {
+                                        id: dummy_pc_id,
+                                        hostname: "Workstation-PC".into(),
+                                        os: "windows".into(),
+                                        rtt_ms: 12,
+                                        telemetry: None,
+                                        socks_active: false,
+                                        clipboard_active: true,
+                                    }]);
+                                    let bytes = bincode::serialize(&resp).unwrap();
+                                    s.write_all(&(bytes.len() as u32).to_be_bytes()).await.unwrap();
+                                    s.write_all(&bytes).await.unwrap();
+                                    let _ = s.finish();
+                                }
+                                ControllerRequest::Power { target_id, cmd } => {
+                                    assert_eq!(target_id, dummy_pc_id);
+                                    assert_eq!(cmd, PowerCommand::LockScreen);
+                                    let resp = ControllerResponse::Ok("Locked".into());
+                                    let bytes = bincode::serialize(&resp).unwrap();
+                                    s.write_all(&(bytes.len() as u32).to_be_bytes()).await.unwrap();
+                                    s.write_all(&bytes).await.unwrap();
+                                    let _ = s.finish();
+                                }
+                                ControllerRequest::FileList { .. } => {
+                                    let resp = ControllerResponse::FileList(FileListResponse::Ok {
+                                        rel_path: String::new(),
+                                        entries: vec![FileEntry {
+                                            name: "report.pdf".into(),
+                                            is_dir: false,
+                                            size: 9,
+                                            modified_secs: 100,
+                                        }],
+                                    });
+                                    let bytes = bincode::serialize(&resp).unwrap();
+                                    s.write_all(&(bytes.len() as u32).to_be_bytes()).await.unwrap();
+                                    s.write_all(&bytes).await.unwrap();
+                                    let _ = s.finish();
+                                }
+                                ControllerRequest::FileDownload { .. } => {
+                                    let meta = bincode::serialize(&FileDownloadMeta::Ok {
+                                        filename: "report.pdf".into(),
+                                        size: 9,
+                                    })
+                                    .unwrap();
+                                    s.write_all(&(meta.len() as u32).to_be_bytes()).await.unwrap();
+                                    s.write_all(&meta).await.unwrap();
+                                    s.write_all(b"PDF-BYTES").await.unwrap();
+                                    let _ = s.finish();
+                                }
+                                ControllerRequest::FileUpload { filename, size, .. } => {
+                                    let body = r.read_to_end(1024).await.unwrap();
+                                    assert_eq!(body.len() as u64, size);
+                                    let ack = bincode::serialize(&FileUploadAck::Ok {
+                                        saved_path: filename,
+                                        bytes: size,
+                                    })
+                                    .unwrap();
+                                    s.write_all(&(ack.len() as u32).to_be_bytes()).await.unwrap();
+                                    s.write_all(&ack).await.unwrap();
+                                    let _ = s.finish();
+                                }
+                                ControllerRequest::Terminal { .. } => {
+                                    let mut il = [0u8; 4];
+                                    r.read_exact(&mut il).await.unwrap();
+                                    let mut ib = vec![0u8; u32::from_be_bytes(il) as usize];
+                                    r.read_exact(&mut ib).await.unwrap();
+                                    if let TerminalInput::Command(cmd) = bincode::deserialize(&ib).unwrap() {
+                                        let out = bincode::serialize(&TerminalOutput::Stdout(
+                                            format!("ran:{}\n", cmd),
+                                        ))
+                                        .unwrap();
+                                        s.write_all(&(out.len() as u32).to_be_bytes()).await.unwrap();
+                                        s.write_all(&out).await.unwrap();
+                                    }
+                                }
+                                ControllerRequest::RemoteDesktop { .. } => {
+                                    let frame = VideoFrame {
+                                        width: 4,
+                                        height: 4,
+                                        monitor_index: 0,
+                                        monitor_count: 1,
+                                        jpeg_data: vec![0xFF, 0xD8, 0xFF, 0xD9],
+                                        tiles: vec![],
+                                    };
+                                    let fb = bincode::serialize(&frame).unwrap();
+                                    s.write_all(&(fb.len() as u32).to_be_bytes()).await.unwrap();
+                                    s.write_all(&fb).await.unwrap();
+                                }
+                                _ => {}
+                            }
+                        }
+                    });
+                    controller_checked = true;
+                }
+                other => panic!("unexpected control message: {:?}", other),
+            }
+        }
+        (client_checked, controller_checked)
+    });
+
+    let engine = MobileBridgeEngine::new(
+        data_dir,
+        shared_dir.clone(),
+        "Pixel Test".into(),
+        "android".into(),
+    )
+    .unwrap();
+
+    engine.update_telemetry(SystemTelemetry {
+        cpu_percent: 12.0,
+        mem_used_mb: 2048,
+        mem_total_mb: 8192,
+        disk_free_gb: 64,
+        disk_total_gb: 128,
+        battery_percent: Some(87),
+        charging: Some(true),
+    });
+
+    engine
+        .connect(
+            &addr.to_string(),
+            Some(&expected_token),
+            Some(&fp),
+            false,
+            true,
+            true,
+        )
+        .unwrap();
+
+    // Verify Controller operations
+    let clients = engine.list_clients().unwrap();
+    assert_eq!(clients.len(), 1);
+    assert_eq!(clients[0].hostname, "Workstation-PC");
+
+    assert_eq!(
+        engine.send_power(dummy_pc_id, PowerCommand::LockScreen).unwrap(),
+        "Locked"
+    );
+
+    match engine.list_remote_files(dummy_pc_id, String::new()).unwrap() {
+        FileListResponse::Ok { entries, .. } => assert_eq!(entries[0].name, "report.pdf"),
+        other => panic!("unexpected: {:?}", other),
+    }
+
+    let dl_dest = tmp.join("dl_report.pdf");
+    assert_eq!(
+        engine
+            .download_remote_file(dummy_pc_id, "report.pdf".into(), dl_dest.clone())
+            .unwrap(),
+        9
+    );
+    assert_eq!(std::fs::read(&dl_dest).unwrap(), b"PDF-BYTES");
+
+    let up_msg = engine
+        .upload_remote_file(dummy_pc_id, String::new(), dl_dest)
+        .unwrap();
+    assert!(up_msg.contains("dl_report.pdf"));
+
+    // Terminal round-trip
+    engine.open_terminal(dummy_pc_id).unwrap();
+    engine
+        .send_terminal_input(TerminalInput::Command("whoami".into()))
+        .unwrap();
+    let mut term_out = String::new();
+    for _ in 0..40 {
+        if let Some(chunk) = engine.poll_terminal_output() {
+            term_out.push_str(&chunk);
+            if term_out.contains("ran:whoami") {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(term_out.contains("ran:whoami"), "got: {}", term_out);
+    engine.close_terminal();
+
+    // RDP frame round-trip
+    engine.open_rdp(dummy_pc_id).unwrap();
+    let mut got_jpeg = None;
+    for _ in 0..40 {
+        if let Some(j) = engine.poll_rdp_jpeg() {
+            got_jpeg = Some(j);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(got_jpeg.unwrap(), vec![0xFF, 0xD8, 0xFF, 0xD9]);
+    engine.close_rdp();
+
+    // Wait for clipboard push from server to mobile client
+    let mut got_cb = None;
+    for _ in 0..40 {
+        if let Some(cb) = engine.poll_incoming_clipboard() {
+            got_cb = Some(cb);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(got_cb.as_deref(), Some("from-pc"));
+
+    let (client_ok, ctrl_ok) = rt.block_on(server_task).unwrap();
+    assert!(client_ok && ctrl_ok);
+
+    engine.disconnect();
+    let _ = std::fs::remove_dir_all(&tmp);
+}

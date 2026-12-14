@@ -3,9 +3,10 @@ use crate::{
     os::unmount_webdav_os,
     state::{
         format_bytes, hash_str, ActivityLevel, ActivityLog, ClientRegistry, ClientSession,
-        ClipboardSyncHandle, PendingApproval, PendingRegistry, ReverseTargetMap, SettingsStore,
-        MAX_AUDIO_PACKET_BYTES, MAX_CLIPBOARD_BYTES, MAX_FILE_LIST_BYTES, MAX_TELEMETRY_BYTES,
-        MAX_UPLOAD_ACK_BYTES, UPLOAD_CHUNK_SIZE,
+        ClipboardSyncHandle, PeerBridgeEntry, PeerBridgeManager, PendingApproval, PendingRegistry,
+        ReverseTarget, ReverseTargetMap, SettingsStore, MAX_AUDIO_PACKET_BYTES,
+        MAX_CLIPBOARD_BYTES, MAX_FILE_LIST_BYTES, MAX_TELEMETRY_BYTES, MAX_UPLOAD_ACK_BYTES,
+        UPLOAD_CHUNK_SIZE,
     },
 };
 use anyhow::Result;
@@ -18,8 +19,9 @@ use nokhwa::{
 };
 use protocol::{
     AudioPacket, CameraPacket, ClientStreamRequest, ClipboardMessage, ControlMessage,
-    FileDownloadMeta, FileListResponse, FileUploadAck, LanDiscoveryReply, StreamRequest,
-    SystemTelemetry, DISCOVERY_MAGIC, DISCOVERY_PORT, PROTOCOL_VERSION,
+    ControllerRequest, ControllerResponse, FileDownloadMeta, FileListResponse, FileUploadAck,
+    LanDiscoveryReply, PeerBridgeKind, RemoteClientSummary, StreamRequest, SystemTelemetry,
+    DISCOVERY_MAGIC, DISCOVERY_PORT, PROTOCOL_VERSION,
 };
 use quinn::Connection;
 use std::{
@@ -33,7 +35,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
     sync::{mpsc, oneshot, watch},
 };
@@ -91,6 +93,7 @@ pub async fn handle_client_session(
     registry: ClientRegistry,
     pending_approvals: PendingRegistry,
     reverse_targets: ReverseTargetMap,
+    peer_bridges: PeerBridgeManager,
     auth_store: Arc<AuthStore>,
     settings_store: Arc<SettingsStore>,
     activity: ActivityLog,
@@ -102,6 +105,28 @@ pub async fn handle_client_session(
     let msg: ControlMessage = bincode::deserialize(&buf)?;
 
     let (client_info, provided_token, client_version) = match msg {
+        ControlMessage::RegisterController {
+            protocol_version,
+            device_name,
+            os,
+            token,
+        } => {
+            return handle_controller_session(
+                conn,
+                send,
+                protocol_version,
+                device_name,
+                os,
+                token,
+                registry,
+                reverse_targets,
+                peer_bridges,
+                auth_store,
+                activity,
+                ui_dirty,
+            )
+            .await;
+        }
         ControlMessage::RegisterV2 {
             protocol_version,
             info,
@@ -261,9 +286,10 @@ pub async fn handle_client_session(
         let _ = stream_client_telemetry(conn_tel, client_id, reg_tel, dirty_tel, tel_stop).await;
     });
 
-    // 3. Client-initiated streams (Reverse Port Forwarding connections)
+    // 3. Client-initiated streams (Reverse Port Forwarding & Device-to-Device Mesh Bridges)
     let conn_rev = conn.clone();
     let rev_map = reverse_targets.clone();
+    let reg_rev = registry.clone();
     let mut rev_stop = session_stop_rx.clone();
     let reverse_accept_task = tokio::spawn(async move {
         loop {
@@ -275,6 +301,7 @@ pub async fn handle_client_session(
                 break;
             };
             let targets = rev_map.clone();
+            let reg = reg_rev.clone();
             let mut stream_stop = rev_stop.clone();
             tokio::spawn(async move {
                 let mut len_buf = [0u8; 4];
@@ -292,15 +319,63 @@ pub async fn handle_client_session(
                 if let Ok(ClientStreamRequest::ReverseConnect { tunnel_id }) =
                     bincode::deserialize(&hdr_buf)
                 {
-                    if let Some(local_port) = targets.get(&tunnel_id).map(|v| *v) {
-                        if let Ok(mut local_tcp) =
-                            TcpStream::connect(("127.0.0.1", local_port)).await
-                        {
-                            let mut quic_stream = tokio::io::join(recv, send);
-                            let _ = tokio::select! {
-                                res = tokio::io::copy_bidirectional(&mut local_tcp, &mut quic_stream) => res.ok(),
-                                _ = stream_stop.changed() => None,
+                    let Some(target) = targets.get(&tunnel_id).map(|v| v.clone()) else {
+                        return;
+                    };
+                    match target {
+                        ReverseTarget::LocalServerPort(local_port) => {
+                            if let Ok(mut local_tcp) =
+                                TcpStream::connect(("127.0.0.1", local_port)).await
+                            {
+                                let mut quic_stream = tokio::io::join(recv, send);
+                                let _ = tokio::select! {
+                                    res = tokio::io::copy_bidirectional(&mut local_tcp, &mut quic_stream) => res.ok(),
+                                    _ = stream_stop.changed() => None,
+                                };
+                            }
+                        }
+                        ReverseTarget::PeerPort {
+                            target_client_id,
+                            remote_host,
+                            remote_port,
+                        } => {
+                            let Some(target_conn) = reg.get(&target_client_id).map(|e| e.conn.clone()) else {
+                                return;
                             };
+                            let run = async {
+                                let (mut ts, mut tr) = target_conn.open_bi().await?;
+                                send_stream_header(
+                                    &mut ts,
+                                    &StreamRequest::SocksConnect {
+                                        host: remote_host,
+                                        port: remote_port,
+                                    },
+                                )
+                                .await?;
+                                let mut status = [0u8; 1];
+                                tr.read_exact(&mut status).await?;
+                                if status[0] == 0x00 {
+                                    let mut src_stream = tokio::io::join(recv, send);
+                                    let mut dst_stream = tokio::io::join(tr, ts);
+                                    let _ = tokio::io::copy_bidirectional(
+                                        &mut src_stream,
+                                        &mut dst_stream,
+                                    )
+                                    .await;
+                                }
+                                Ok::<(), anyhow::Error>(())
+                            };
+                            tokio::select! {
+                                _ = run => {},
+                                _ = stream_stop.changed() => {},
+                            }
+                        }
+                        ReverseTarget::PeerSocksProxy { target_client_id } => {
+                            let Some(target_conn) = reg.get(&target_client_id).map(|e| e.conn.clone()) else {
+                                return;
+                            };
+                            let src_stream = tokio::io::join(recv, send);
+                            let _ = handle_socks5_stream(src_stream, target_conn, stream_stop).await;
                         }
                     }
                 }
@@ -371,11 +446,398 @@ pub async fn handle_client_session(
             });
         }
     }
+    peer_bridges.stop_for_client(client_id);
     activity.push(
         ActivityLevel::Info,
         format!("Cliente desconectado: {}", hostname),
     );
     ui_dirty.store(true, Ordering::Release);
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_controller_session(
+    conn: Connection,
+    mut send: quinn::SendStream,
+    protocol_version: u32,
+    device_name: String,
+    os: String,
+    token: String,
+    registry: ClientRegistry,
+    reverse_targets: ReverseTargetMap,
+    peer_bridges: PeerBridgeManager,
+    auth_store: Arc<AuthStore>,
+    activity: ActivityLog,
+    ui_dirty: Arc<AtomicBool>,
+) -> Result<()> {
+    if protocol_version != PROTOCOL_VERSION {
+        let rej = bincode::serialize(&ControlMessage::Rejected {
+            reason: format!(
+                "Versión incompatible (app móvil v{}, servidor v{})",
+                protocol_version, PROTOCOL_VERSION
+            ),
+        })?;
+        let _ = send.write_all(&rej).await;
+        let _ = send.finish();
+        let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+        return Ok(());
+    }
+
+    let expected_token = auth_store.token();
+    if expected_token.is_empty() || token.trim() != expected_token {
+        activity.push(
+            ActivityLevel::Warn,
+            format!("Controlador móvil rechazado (token inválido): {} ({})", device_name, os),
+        );
+        let rej = bincode::serialize(&ControlMessage::Rejected {
+            reason: "Token de emparejamiento inválido para modo controlador.".to_string(),
+        })?;
+        let _ = send.write_all(&rej).await;
+        let _ = send.finish();
+        let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+        return Ok(());
+    }
+
+    let ack = bincode::serialize(&ControlMessage::Registered {
+        assigned_session: 2,
+    })?;
+    send.write_all(&ack).await?;
+    send.finish()?;
+
+    activity.push(
+        ActivityLevel::Success,
+        format!("Controlador móvil conectado: {} ({})", device_name, os),
+    );
+
+    loop {
+        let accept_res = conn.accept_bi().await;
+        let Ok((ctrl_send, ctrl_recv)) = accept_res else {
+            break;
+        };
+        let reg = registry.clone();
+        let rev = reverse_targets.clone();
+        let pb = peer_bridges.clone();
+        let act = activity.clone();
+        let dirty = ui_dirty.clone();
+        let dev = device_name.clone();
+        tokio::spawn(async move {
+            let _ = handle_controller_request(ctrl_send, ctrl_recv, reg, rev, pb, act, dirty, dev).await;
+        });
+    }
+
+    activity.push(
+        ActivityLevel::Info,
+        format!("Controlador móvil desconectado: {}", device_name),
+    );
+    Ok(())
+}
+
+async fn write_controller_response(
+    send: &mut quinn::SendStream,
+    resp: &ControllerResponse,
+) -> Result<()> {
+    let encoded = bincode::serialize(resp)?;
+    send.write_all(&(encoded.len() as u32).to_be_bytes())
+        .await?;
+    send.write_all(&encoded).await?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_controller_request(
+    mut send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
+    registry: ClientRegistry,
+    reverse_targets: ReverseTargetMap,
+    peer_bridges: PeerBridgeManager,
+    activity: ActivityLog,
+    ui_dirty: Arc<AtomicBool>,
+    device_name: String,
+) -> Result<()> {
+    let mut len_buf = [0u8; 4];
+    recv.read_exact(&mut len_buf).await?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len == 0 || len > 1024 * 1024 {
+        anyhow::bail!("Solicitud de controlador inválida");
+    }
+    let mut req_buf = vec![0u8; len];
+    recv.read_exact(&mut req_buf).await?;
+    let req: ControllerRequest = bincode::deserialize(&req_buf)?;
+
+    match req {
+        ControllerRequest::ListClients => {
+            let mut list: Vec<RemoteClientSummary> = registry
+                .iter()
+                .map(|e| {
+                    let s = e.value();
+                    RemoteClientSummary {
+                        id: s.info.id,
+                        hostname: s.info.hostname.clone(),
+                        os: s.info.os.clone(),
+                        rtt_ms: s.rtt_ms as u64,
+                        telemetry: s.telemetry.clone(),
+                        socks_active: s.socks_addr.is_some(),
+                        clipboard_active: s.clipboard_sync.is_some(),
+                    }
+                })
+                .collect();
+            list.sort_by(|a, b| a.hostname.cmp(&b.hostname));
+            write_controller_response(&mut send, &ControllerResponse::Clients(list)).await?;
+            let _ = send.finish();
+        }
+        ControllerRequest::Power { target_id, cmd } => {
+            let Some(target_conn) = registry.get(&target_id).map(|e| e.conn.clone()) else {
+                write_controller_response(
+                    &mut send,
+                    &ControllerResponse::Err("Equipo destino no conectado".to_string()),
+                )
+                .await?;
+                let _ = send.finish();
+                return Ok(());
+            };
+            let res: Result<()> = async {
+                let (mut s, _r) = target_conn.open_bi().await?;
+                send_stream_header(&mut s, &StreamRequest::PowerAction(cmd)).await?;
+                s.finish()?;
+                Ok(())
+            }
+            .await;
+            let resp = match res {
+                Ok(()) => {
+                    activity.push(
+                        ActivityLevel::Warn,
+                        format!("{} envió {:?} a {}", device_name, cmd, target_id),
+                    );
+                    ControllerResponse::Ok(format!("Acción {:?} enviada", cmd))
+                }
+                Err(e) => ControllerResponse::Err(e.to_string()),
+            };
+            write_controller_response(&mut send, &resp).await?;
+            let _ = send.finish();
+        }
+        ControllerRequest::FileList {
+            target_id,
+            rel_path,
+        } => {
+            let Some(target_conn) = registry.get(&target_id).map(|e| e.conn.clone()) else {
+                write_controller_response(
+                    &mut send,
+                    &ControllerResponse::Err("Equipo destino no conectado".to_string()),
+                )
+                .await?;
+                let _ = send.finish();
+                return Ok(());
+            };
+            let resp = match list_remote_files(&target_conn, rel_path).await {
+                Ok(fl) => ControllerResponse::FileList(fl),
+                Err(e) => ControllerResponse::Err(e.to_string()),
+            };
+            write_controller_response(&mut send, &resp).await?;
+            let _ = send.finish();
+        }
+        ControllerRequest::FileDownload {
+            target_id,
+            rel_path,
+        } => {
+            let Some(target_conn) = registry.get(&target_id).map(|e| e.conn.clone()) else {
+                let err = bincode::serialize(&FileDownloadMeta::Err(
+                    "Equipo destino no conectado".to_string(),
+                ))?;
+                send.write_all(&(err.len() as u32).to_be_bytes()).await?;
+                send.write_all(&err).await?;
+                let _ = send.finish();
+                return Ok(());
+            };
+            let (mut ts, tr) = target_conn.open_bi().await?;
+            send_stream_header(&mut ts, &StreamRequest::FileDownload { rel_path }).await?;
+            ts.finish()?;
+            let mut mobile_stream = tokio::io::join(recv, send);
+            let mut target_stream = tokio::io::join(tr, ts);
+            let _ = tokio::io::copy_bidirectional(&mut mobile_stream, &mut target_stream).await;
+        }
+        ControllerRequest::FileUpload {
+            target_id,
+            rel_dir,
+            filename,
+            size,
+        } => {
+            let Some(target_conn) = registry.get(&target_id).map(|e| e.conn.clone()) else {
+                let err = bincode::serialize(&FileUploadAck::Err(
+                    "Equipo destino no conectado".to_string(),
+                ))?;
+                send.write_all(&(err.len() as u32).to_be_bytes()).await?;
+                send.write_all(&err).await?;
+                let _ = send.finish();
+                return Ok(());
+            };
+            let (mut ts, tr) = target_conn.open_bi().await?;
+            send_stream_header(
+                &mut ts,
+                &StreamRequest::FileUploadTo {
+                    rel_dir,
+                    filename,
+                    size,
+                },
+            )
+            .await?;
+            let mut mobile_stream = tokio::io::join(recv, send);
+            let mut target_stream = tokio::io::join(tr, ts);
+            let _ = tokio::io::copy_bidirectional(&mut mobile_stream, &mut target_stream).await;
+        }
+        ControllerRequest::Terminal { target_id } => {
+            let Some(target_conn) = registry.get(&target_id).map(|e| e.conn.clone()) else {
+                let _ = send.finish();
+                return Ok(());
+            };
+            let (mut ts, tr) = target_conn.open_bi().await?;
+            send_stream_header(&mut ts, &StreamRequest::Terminal).await?;
+            let mut mobile_stream = tokio::io::join(recv, send);
+            let mut target_stream = tokio::io::join(tr, ts);
+            let _ = tokio::io::copy_bidirectional(&mut mobile_stream, &mut target_stream).await;
+        }
+        ControllerRequest::RemoteDesktop { target_id } => {
+            let Some(target_conn) = registry.get(&target_id).map(|e| e.conn.clone()) else {
+                let _ = send.finish();
+                return Ok(());
+            };
+            let (mut ts, tr) = target_conn.open_bi().await?;
+            send_stream_header(&mut ts, &StreamRequest::RemoteDesktop).await?;
+            let mut mobile_stream = tokio::io::join(recv, send);
+            let mut target_stream = tokio::io::join(tr, ts);
+            let _ = tokio::io::copy_bidirectional(&mut mobile_stream, &mut target_stream).await;
+        }
+        ControllerRequest::ClipboardPush { target_id, text } => {
+            let pushed = if let Some(entry) = registry.get(&target_id) {
+                if let Some(ref clip) = entry.clipboard_sync {
+                    clip.tx.try_send(text).is_ok()
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            let resp = if pushed {
+                ControllerResponse::Ok("Portapapeles enviado al cliente".to_string())
+            } else {
+                ControllerResponse::Err(
+                    "Activa Portapapeles Bidireccional en ese cliente para recibir texto"
+                        .to_string(),
+                )
+            };
+            write_controller_response(&mut send, &resp).await?;
+            let _ = send.finish();
+        }
+        ControllerRequest::CopyFileBetween {
+            source_client_id,
+            source_rel_path,
+            dest_client_id,
+            dest_rel_dir,
+        } => {
+            let src = registry
+                .get(&source_client_id)
+                .map(|e| (e.conn.clone(), e.info.hostname.clone()));
+            let dst = registry
+                .get(&dest_client_id)
+                .map(|e| (e.conn.clone(), e.info.hostname.clone()));
+            let resp = match (src, dst) {
+                (Some((src_conn, src_host)), Some((dst_conn, dst_host))) => {
+                    let dummy_status = Arc::new(Mutex::new(None));
+                    match copy_file_between_clients(
+                        src_conn,
+                        src_host,
+                        source_rel_path,
+                        dst_conn,
+                        dst_host,
+                        dest_rel_dir,
+                        dummy_status,
+                        activity.clone(),
+                    )
+                    .await
+                    {
+                        Ok(msg) => ControllerResponse::Ok(msg),
+                        Err(e) => ControllerResponse::Err(e.to_string()),
+                    }
+                }
+                _ => ControllerResponse::Err("Origen o destino no conectado".to_string()),
+            };
+            write_controller_response(&mut send, &resp).await?;
+            let _ = send.finish();
+        }
+        ControllerRequest::StartPeerPortForward {
+            listen_client_id,
+            listen_port,
+            target_client_id,
+            target_host,
+            target_port,
+        } => {
+            let resp = match start_peer_port_forward(
+                registry.clone(),
+                reverse_targets.clone(),
+                peer_bridges.clone(),
+                listen_client_id,
+                listen_port,
+                target_client_id,
+                target_host,
+                target_port,
+                activity.clone(),
+                ui_dirty.clone(),
+            )
+            .await
+            {
+                Ok(summary) => ControllerResponse::Ok(summary),
+                Err(e) => ControllerResponse::Err(e.to_string()),
+            };
+            write_controller_response(&mut send, &resp).await?;
+            let _ = send.finish();
+        }
+        ControllerRequest::StartPeerSocksProxy {
+            listen_client_id,
+            listen_port,
+            exit_client_id,
+        } => {
+            let resp = match start_peer_socks_proxy(
+                registry.clone(),
+                reverse_targets.clone(),
+                peer_bridges.clone(),
+                listen_client_id,
+                listen_port,
+                exit_client_id,
+                activity.clone(),
+                ui_dirty.clone(),
+            )
+            .await
+            {
+                Ok(summary) => ControllerResponse::Ok(summary),
+                Err(e) => ControllerResponse::Err(e.to_string()),
+            };
+            write_controller_response(&mut send, &resp).await?;
+            let _ = send.finish();
+        }
+        ControllerRequest::StopPeerBridge { bridge_id } => {
+            let resp = if let Some(entry) = peer_bridges.stop(bridge_id) {
+                reverse_targets.remove(&bridge_id);
+                ui_dirty.store(true, Ordering::Release);
+                activity.push(
+                    ActivityLevel::Info,
+                    format!(
+                        "Puente entre dispositivos #{} detenido ({} -> {})",
+                        bridge_id, entry.listen_hostname, entry.target_hostname
+                    ),
+                );
+                ControllerResponse::Ok(format!("Puente #{} detenido", bridge_id))
+            } else {
+                ControllerResponse::Err(format!("Puente #{} no encontrado", bridge_id))
+            };
+            write_controller_response(&mut send, &resp).await?;
+            let _ = send.finish();
+        }
+        ControllerRequest::ListPeerBridges => {
+            let list = peer_bridges.list_summaries();
+            write_controller_response(&mut send, &ControllerResponse::PeerBridges(list)).await?;
+            let _ = send.finish();
+        }
+    }
 
     Ok(())
 }
@@ -512,7 +974,7 @@ pub async fn start_reverse_port_forward(
         anyhow::bail!("El cliente no pudo abrir el puerto local {}", remote_listen_port);
     }
     let bound_port = u16::from_be_bytes([reply[1], reply[2]]);
-    reverse_targets.insert(tunnel_id, local_server_port);
+    reverse_targets.insert(tunnel_id, ReverseTarget::LocalServerPort(local_server_port));
 
     let (stop_tx, mut stop_rx) = watch::channel(false);
     tokio::spawn(async move {
@@ -527,6 +989,337 @@ pub async fn start_reverse_port_forward(
     });
 
     Ok((bound_port, stop_tx))
+}
+
+/// Copia un archivo directamente de un Dispositivo A a un Dispositivo B transmitiendo
+/// en chunks de 64 KB por QUIC sin escribir archivos temporales en el servidor.
+#[allow(clippy::too_many_arguments)]
+pub async fn copy_file_between_clients(
+    source_conn: Connection,
+    source_hostname: String,
+    source_rel_path: String,
+    dest_conn: Connection,
+    dest_hostname: String,
+    dest_rel_dir: String,
+    status_out: Arc<Mutex<Option<String>>>,
+    activity: ActivityLog,
+) -> Result<String> {
+    // 1) Abrir stream de descarga en el origen
+    let (mut src_send, mut src_recv) = source_conn.open_bi().await?;
+    send_stream_header(
+        &mut src_send,
+        &StreamRequest::FileDownload {
+            rel_path: source_rel_path.clone(),
+        },
+    )
+    .await?;
+    src_send.finish()?;
+
+    let mut meta_len_buf = [0u8; 4];
+    src_recv.read_exact(&mut meta_len_buf).await?;
+    let meta_len = u32::from_be_bytes(meta_len_buf) as usize;
+    if meta_len == 0 || meta_len > MAX_UPLOAD_ACK_BYTES {
+        anyhow::bail!("Metadatos de origen inválidos");
+    }
+    let mut meta_buf = vec![0u8; meta_len];
+    src_recv.read_exact(&mut meta_buf).await?;
+    let (filename, size) = match bincode::deserialize::<FileDownloadMeta>(&meta_buf)? {
+        FileDownloadMeta::Ok { filename, size } => (filename, size),
+        FileDownloadMeta::Err(e) => anyhow::bail!("Origen ({}): {}", source_hostname, e),
+    };
+
+    // 2) Abrir stream de subida en el destino
+    let (mut dst_send, mut dst_recv) = dest_conn.open_bi().await?;
+    send_stream_header(
+        &mut dst_send,
+        &StreamRequest::FileUploadTo {
+            rel_dir: dest_rel_dir.clone(),
+            filename: filename.clone(),
+            size,
+        },
+    )
+    .await?;
+
+    if let Ok(mut st) = status_out.lock() {
+        *st = Some(format!(
+            "Copiando {} ({}) de {} → {}...",
+            filename,
+            format_bytes(size),
+            source_hostname,
+            dest_hostname
+        ));
+    }
+
+    // 3) Pipe chunk-a-chunk en RAM constante (64 KB)
+    let mut buf = vec![0u8; UPLOAD_CHUNK_SIZE];
+    let mut copied: u64 = 0;
+    let mut last_ui_update = Instant::now();
+    while copied < size {
+        let remaining = (size - copied) as usize;
+        let to_read = remaining.min(buf.len());
+        match src_recv.read(&mut buf[..to_read]).await? {
+            None => break,
+            Some(0) => continue,
+            Some(n) => {
+                dst_send.write_all(&buf[..n]).await?;
+                copied += n as u64;
+                if last_ui_update.elapsed() >= Duration::from_millis(120) {
+                    last_ui_update = Instant::now();
+                    let pct = if size == 0 {
+                        100
+                    } else {
+                        ((copied * 100) / size).min(100)
+                    };
+                    if let Ok(mut st) = status_out.lock() {
+                        *st = Some(format!(
+                            "Copiando {} ({} → {})... {}% ({}/{})",
+                            filename,
+                            source_hostname,
+                            dest_hostname,
+                            pct,
+                            format_bytes(copied),
+                            format_bytes(size)
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    dst_send.finish()?;
+
+    if copied != size {
+        anyhow::bail!(
+            "Transferencia incompleta ({} de {} bytes)",
+            copied,
+            size
+        );
+    }
+
+    // 4) Leer confirmación de escritura del destino
+    let mut ack_len_buf = [0u8; 4];
+    dst_recv.read_exact(&mut ack_len_buf).await?;
+    let ack_len = u32::from_be_bytes(ack_len_buf) as usize;
+    if ack_len == 0 || ack_len > MAX_UPLOAD_ACK_BYTES {
+        anyhow::bail!("Confirmación inválida del destino");
+    }
+    let mut ack_buf = vec![0u8; ack_len];
+    dst_recv.read_exact(&mut ack_buf).await?;
+    match bincode::deserialize::<FileUploadAck>(&ack_buf)? {
+        FileUploadAck::Ok { saved_path, bytes } => {
+            let msg = format!(
+                "Copiado {} ({}) de {} → {} ({})",
+                filename,
+                format_bytes(bytes),
+                source_hostname,
+                dest_hostname,
+                saved_path
+            );
+            activity.push(ActivityLevel::Success, msg.clone());
+            if let Ok(mut st) = status_out.lock() {
+                *st = Some(msg.clone());
+            }
+            Ok(msg)
+        }
+        FileUploadAck::Err(e) => anyhow::bail!("Destino ({}): {}", dest_hostname, e),
+    }
+}
+
+/// Crea un reenvío de puerto TCP entre dos dispositivos conectados:
+/// Dispositivo A (127.0.0.1:<listen_port>) → Servidor → Dispositivo B (<target_host>:<target_port>)
+#[allow(clippy::too_many_arguments)]
+pub async fn start_peer_port_forward(
+    registry: ClientRegistry,
+    reverse_targets: ReverseTargetMap,
+    peer_bridges: PeerBridgeManager,
+    listen_client_id: Uuid,
+    listen_port: u16,
+    target_client_id: Uuid,
+    target_host: String,
+    target_port: u16,
+    activity: ActivityLog,
+    ui_dirty: Arc<AtomicBool>,
+) -> Result<String> {
+    if listen_client_id == target_client_id {
+        anyhow::bail!("Selecciona dos dispositivos diferentes para el puente");
+    }
+    if target_port == 0 {
+        anyhow::bail!("El puerto destino debe ser mayor que 0");
+    }
+    let (listen_conn, listen_hostname) = registry
+        .get(&listen_client_id)
+        .map(|e| (e.conn.clone(), e.info.hostname.clone()))
+        .ok_or_else(|| anyhow::anyhow!("Dispositivo de escucha no conectado"))?;
+    let target_hostname = registry
+        .get(&target_client_id)
+        .map(|e| e.info.hostname.clone())
+        .ok_or_else(|| anyhow::anyhow!("Dispositivo destino no conectado"))?;
+
+    let bridge_id = peer_bridges.alloc_id();
+    let (mut send, mut recv) = listen_conn.open_bi().await?;
+    send_stream_header(
+        &mut send,
+        &StreamRequest::ReversePortForward {
+            tunnel_id: bridge_id,
+            remote_listen_port: listen_port,
+        },
+    )
+    .await?;
+
+    let mut reply = [0u8; 3];
+    recv.read_exact(&mut reply).await?;
+    if reply[0] != 0x00 {
+        anyhow::bail!(
+            "{} no pudo abrir el puerto local {}",
+            listen_hostname,
+            listen_port
+        );
+    }
+    let bound_port = u16::from_be_bytes([reply[1], reply[2]]);
+
+    reverse_targets.insert(
+        bridge_id,
+        ReverseTarget::PeerPort {
+            target_client_id,
+            remote_host: target_host.clone(),
+            remote_port: target_port,
+        },
+    );
+
+    let (stop_tx, mut stop_rx) = watch::channel(false);
+    peer_bridges.entries.insert(
+        bridge_id,
+        PeerBridgeEntry {
+            id: bridge_id,
+            listen_client_id,
+            listen_hostname: listen_hostname.clone(),
+            listen_port: bound_port,
+            target_client_id,
+            target_hostname: target_hostname.clone(),
+            kind: PeerBridgeKind::PortForward {
+                target_host: target_host.clone(),
+                target_port,
+            },
+            shutdown_tx: stop_tx,
+        },
+    );
+    ui_dirty.store(true, Ordering::Release);
+
+    let rev_cleanup = reverse_targets.clone();
+    let pb_cleanup = peer_bridges.clone();
+    let dirty_cleanup = ui_dirty.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = stop_rx.changed() => {},
+            _ = listen_conn.closed() => {},
+            _ = recv.read_chunk(1, true) => {},
+        }
+        rev_cleanup.remove(&bridge_id);
+        pb_cleanup.entries.remove(&bridge_id);
+        dirty_cleanup.store(true, Ordering::Release);
+        let _ = send.finish();
+        let _ = recv.stop(0u32.into());
+    });
+
+    let msg = format!(
+        "Puerto P2P #{}: {}:{} → {} ({}:{})",
+        bridge_id, listen_hostname, bound_port, target_hostname, target_host, target_port
+    );
+    activity.push(ActivityLevel::Success, msg.clone());
+    Ok(msg)
+}
+
+/// Crea un Proxy SOCKS5 entre dos dispositivos conectados:
+/// Dispositivo A (SOCKS5 en 127.0.0.1:<listen_port>) → Servidor → Internet/LAN de Dispositivo B
+#[allow(clippy::too_many_arguments)]
+pub async fn start_peer_socks_proxy(
+    registry: ClientRegistry,
+    reverse_targets: ReverseTargetMap,
+    peer_bridges: PeerBridgeManager,
+    listen_client_id: Uuid,
+    listen_port: u16,
+    exit_client_id: Uuid,
+    activity: ActivityLog,
+    ui_dirty: Arc<AtomicBool>,
+) -> Result<String> {
+    if listen_client_id == exit_client_id {
+        anyhow::bail!("Selecciona dos dispositivos diferentes para el proxy entre dispositivos");
+    }
+    let (listen_conn, listen_hostname) = registry
+        .get(&listen_client_id)
+        .map(|e| (e.conn.clone(), e.info.hostname.clone()))
+        .ok_or_else(|| anyhow::anyhow!("Dispositivo de escucha no conectado"))?;
+    let exit_hostname = registry
+        .get(&exit_client_id)
+        .map(|e| e.info.hostname.clone())
+        .ok_or_else(|| anyhow::anyhow!("Dispositivo de salida no conectado"))?;
+
+    let bridge_id = peer_bridges.alloc_id();
+    let (mut send, mut recv) = listen_conn.open_bi().await?;
+    send_stream_header(
+        &mut send,
+        &StreamRequest::ReversePortForward {
+            tunnel_id: bridge_id,
+            remote_listen_port: listen_port,
+        },
+    )
+    .await?;
+
+    let mut reply = [0u8; 3];
+    recv.read_exact(&mut reply).await?;
+    if reply[0] != 0x00 {
+        anyhow::bail!(
+            "{} no pudo abrir el puerto SOCKS5 {}",
+            listen_hostname,
+            listen_port
+        );
+    }
+    let bound_port = u16::from_be_bytes([reply[1], reply[2]]);
+
+    reverse_targets.insert(
+        bridge_id,
+        ReverseTarget::PeerSocksProxy {
+            target_client_id: exit_client_id,
+        },
+    );
+
+    let (stop_tx, mut stop_rx) = watch::channel(false);
+    peer_bridges.entries.insert(
+        bridge_id,
+        PeerBridgeEntry {
+            id: bridge_id,
+            listen_client_id,
+            listen_hostname: listen_hostname.clone(),
+            listen_port: bound_port,
+            target_client_id: exit_client_id,
+            target_hostname: exit_hostname.clone(),
+            kind: PeerBridgeKind::Socks5Proxy,
+            shutdown_tx: stop_tx,
+        },
+    );
+    ui_dirty.store(true, Ordering::Release);
+
+    let rev_cleanup = reverse_targets.clone();
+    let pb_cleanup = peer_bridges.clone();
+    let dirty_cleanup = ui_dirty.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = stop_rx.changed() => {},
+            _ = listen_conn.closed() => {},
+            _ = recv.read_chunk(1, true) => {},
+        }
+        rev_cleanup.remove(&bridge_id);
+        pb_cleanup.entries.remove(&bridge_id);
+        dirty_cleanup.store(true, Ordering::Release);
+        let _ = send.finish();
+        let _ = recv.stop(0u32.into());
+    });
+
+    let msg = format!(
+        "Proxy SOCKS5 P2P #{}: {}:{} → salida por {}",
+        bridge_id, listen_hostname, bound_port, exit_hostname
+    );
+    activity.push(ActivityLevel::Success, msg.clone());
+    Ok(msg)
 }
 
 pub fn start_clipboard_sync(
@@ -901,7 +1694,7 @@ pub fn start_socks5_tunnel(
             let c = conn.clone();
             let conn_stop = stop_rx.clone();
             tokio::spawn(async move {
-                let _ = handle_socks5_client(socket, c, conn_stop).await;
+                let _ = handle_socks5_stream(socket, c, conn_stop).await;
             });
         }
     });
@@ -909,8 +1702,8 @@ pub fn start_socks5_tunnel(
     Ok((addr, stop_tx))
 }
 
-async fn handle_socks5_client(
-    mut socket: TcpStream,
+async fn handle_socks5_stream<S: AsyncRead + AsyncWrite + Unpin>(
+    mut socket: S,
     conn: Connection,
     mut stop_rx: watch::Receiver<bool>,
 ) -> Result<()> {
@@ -1281,4 +2074,431 @@ pub async fn stream_server_microphone(
     })
     .await;
     Ok(())
+}
+
+#[cfg(test)]
+mod mesh_tests {
+    use super::*;
+    use crate::tls::ServerTlsIdentity;
+    use dashmap::DashMap;
+    use protocol::{ClientInfo, FileEntry, VideoFrame};
+    use quinn::Endpoint;
+    use rustls::pki_types::CertificateDer;
+
+    #[derive(Debug)]
+    struct TrustPinned(Vec<u8>);
+    impl rustls::client::danger::ServerCertVerifier for TrustPinned {
+        fn verify_server_cert(
+            &self,
+            end_entity: &CertificateDer<'_>,
+            _: &[CertificateDer<'_>],
+            _: &rustls::pki_types::ServerName<'_>,
+            _: &[u8],
+            _: rustls::pki_types::UnixTime,
+        ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            if end_entity.as_ref() == self.0.as_slice() {
+                Ok(rustls::client::danger::ServerCertVerified::assertion())
+            } else {
+                Err(rustls::Error::General("cert mismatch".into()))
+            }
+        }
+        fn verify_tls12_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &rustls::DigitallySignedStruct,
+        ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+        {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn verify_tls13_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &rustls::DigitallySignedStruct,
+        ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+        {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            rustls::crypto::ring::default_provider()
+                .signature_verification_algorithms
+                .supported_schemes()
+        }
+    }
+
+    async fn spawn_mock_client(
+        server_addr: SocketAddr,
+        cert_der: Vec<u8>,
+        token: String,
+        name: &str,
+        shared_dir: PathBuf,
+    ) -> Result<(Uuid, Connection)> {
+        let mut tls = rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(TrustPinned(cert_der)))
+            .with_no_client_auth();
+        tls.alpn_protocols = vec![];
+        let qcfg = quinn::ClientConfig::new(Arc::new(
+            quinn::crypto::rustls::QuicClientConfig::try_from(tls)?,
+        ));
+        let mut ep = Endpoint::client("127.0.0.1:0".parse()?)?;
+        ep.set_default_client_config(qcfg);
+        let conn = ep.connect(server_addr, "localhost")?.await?;
+
+        let id = Uuid::new_v4();
+        let (mut send, mut recv) = conn.open_bi().await?;
+        let reg = bincode::serialize(&ControlMessage::RegisterV2 {
+            protocol_version: PROTOCOL_VERSION,
+            info: ClientInfo {
+                id,
+                hostname: name.to_string(),
+                os: "linux".to_string(),
+            },
+            token: Some(token),
+        })?;
+        send.write_all(&reg).await?;
+        send.finish()?;
+        let ack_buf = recv.read_to_end(4096).await?;
+        let ack: ControlMessage = bincode::deserialize(&ack_buf)?;
+        assert!(matches!(ack, ControlMessage::Registered { .. }));
+
+        let c_loop = conn.clone();
+        let dir = shared_dir.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, mut r)) = c_loop.accept_bi().await {
+                let c_inner = c_loop.clone();
+                let dir_inner = dir.clone();
+                tokio::spawn(async move {
+                    let mut lb = [0u8; 4];
+                    if r.read_exact(&mut lb).await.is_err() {
+                        return;
+                    }
+                    let mut hb = vec![0u8; u32::from_be_bytes(lb) as usize];
+                    if r.read_exact(&mut hb).await.is_err() {
+                        return;
+                    }
+                    let Ok(req) = bincode::deserialize::<StreamRequest>(&hb) else {
+                        return;
+                    };
+                    match req {
+                        StreamRequest::FileDownload { rel_path } => {
+                            let path = dir_inner.join(&rel_path);
+                            let data = tokio::fs::read(&path).await.unwrap();
+                            let meta = bincode::serialize(&FileDownloadMeta::Ok {
+                                filename: rel_path,
+                                size: data.len() as u64,
+                            })
+                            .unwrap();
+                            let _ = s.write_all(&(meta.len() as u32).to_be_bytes()).await;
+                            let _ = s.write_all(&meta).await;
+                            let _ = s.write_all(&data).await;
+                            let _ = s.finish();
+                        }
+                        StreamRequest::FileUploadTo {
+                            filename, size, ..
+                        } => {
+                            let data = r.read_to_end(1024 * 1024).await.unwrap();
+                            assert_eq!(data.len() as u64, size);
+                            let dst = dir_inner.join(&filename);
+                            tokio::fs::write(&dst, &data).await.unwrap();
+                            let ack = bincode::serialize(&FileUploadAck::Ok {
+                                saved_path: dst.display().to_string(),
+                                bytes: size,
+                            })
+                            .unwrap();
+                            let _ = s.write_all(&(ack.len() as u32).to_be_bytes()).await;
+                            let _ = s.write_all(&ack).await;
+                            let _ = s.finish();
+                        }
+                        StreamRequest::SocksConnect { host, port } => {
+                            match TcpStream::connect((host.as_str(), port)).await {
+                                Ok(mut tcp) => {
+                                    let _ = s.write_all(&[0x00]).await;
+                                    let mut q = tokio::io::join(r, s);
+                                    let _ = tokio::io::copy_bidirectional(&mut tcp, &mut q).await;
+                                }
+                                Err(_) => {
+                                    let _ = s.write_all(&[0x01]).await;
+                                    let _ = s.finish();
+                                }
+                            }
+                        }
+                        StreamRequest::ReversePortForward {
+                            tunnel_id,
+                            remote_listen_port,
+                        } => {
+                            let listener = TcpListener::bind(("127.0.0.1", remote_listen_port))
+                                .await
+                                .unwrap();
+                            let bound = listener.local_addr().unwrap().port();
+                            let mut rep = [0u8; 3];
+                            rep[0] = 0x00;
+                            rep[1..3].copy_from_slice(&bound.to_be_bytes());
+                            let _ = s.write_all(&rep).await;
+                            loop {
+                                let acc = tokio::select! {
+                                    res = listener.accept() => res,
+                                    _ = r.read_chunk(1, true) => break,
+                                };
+                                let Ok((mut tcp, _)) = acc else { break };
+                                let c2 = c_inner.clone();
+                                tokio::spawn(async move {
+                                    if let Ok((mut rs, rr)) = c2.open_bi().await {
+                                        let hdr = bincode::serialize(
+                                            &ClientStreamRequest::ReverseConnect { tunnel_id },
+                                        )
+                                        .unwrap();
+                                        let _ = rs
+                                            .write_all(&(hdr.len() as u32).to_be_bytes())
+                                            .await;
+                                        let _ = rs.write_all(&hdr).await;
+                                        let mut q = tokio::io::join(rr, rs);
+                                        let _ =
+                                            tokio::io::copy_bidirectional(&mut tcp, &mut q).await;
+                                    }
+                                });
+                            }
+                        }
+                        StreamRequest::RemoteDesktop => {
+                            let frame = VideoFrame {
+                                width: 16,
+                                height: 16,
+                                monitor_index: 0,
+                                monitor_count: 1,
+                                jpeg_data: vec![0xFF, 0xD8, 0xFF, 0xD9],
+                                tiles: vec![],
+                            };
+                            let enc = bincode::serialize(&frame).unwrap();
+                            let _ = s.write_all(&(enc.len() as u32).to_be_bytes()).await;
+                            let _ = s.write_all(&enc).await;
+                            let _ = r.read_chunk(1, true).await;
+                        }
+                        StreamRequest::FileList { .. } => {
+                            let resp = FileListResponse::Ok {
+                                rel_path: String::new(),
+                                entries: vec![FileEntry {
+                                    name: "sample.bin".into(),
+                                    is_dir: false,
+                                    size: 10,
+                                    modified_secs: 0,
+                                }],
+                            };
+                            let enc = bincode::serialize(&resp).unwrap();
+                            let _ = s.write_all(&(enc.len() as u32).to_be_bytes()).await;
+                            let _ = s.write_all(&enc).await;
+                            let _ = s.finish();
+                        }
+                        _ => {}
+                    }
+                });
+            }
+        });
+
+        Ok((id, conn))
+    }
+
+    #[tokio::test]
+    async fn multi_device_mesh_file_copy_port_forward_socks_and_concurrent_rdp() -> Result<()> {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let tmp = tempfile::TempDir::new()?;
+        let tls_id = Arc::new(ServerTlsIdentity::load_or_generate(Some(tmp.path()))?);
+        let server_cfg = tls_id.build_quinn_config()?;
+        let ep = Endpoint::server(server_cfg, "127.0.0.1:0".parse()?)?;
+        let server_addr = ep.local_addr()?;
+
+        let registry: ClientRegistry = Arc::new(DashMap::new());
+        let pending: PendingRegistry = Arc::new(DashMap::new());
+        let rev_targets: ReverseTargetMap = Arc::new(DashMap::new());
+        let peer_bridges = PeerBridgeManager::new();
+        let auth_store = Arc::new(AuthStore::load_or_init());
+        let token = auth_store.token();
+        let settings = Arc::new(SettingsStore::load_or_default(Some(tmp.path().to_path_buf())));
+        let ui_dirty = Arc::new(AtomicBool::new(false));
+        let activity = ActivityLog::new(ui_dirty.clone());
+        let handle = tokio::runtime::Handle::current();
+
+        let accept_reg = registry.clone();
+        let accept_pend = pending.clone();
+        let accept_rev = rev_targets.clone();
+        let accept_pb = peer_bridges.clone();
+        let accept_auth = auth_store.clone();
+        let accept_set = settings.clone();
+        let accept_act = activity.clone();
+        let accept_dirty = ui_dirty.clone();
+        let accept_handle = handle.clone();
+        tokio::spawn(async move {
+            while let Some(inc) = ep.accept().await {
+                let r = accept_reg.clone();
+                let p = accept_pend.clone();
+                let rv = accept_rev.clone();
+                let pb = accept_pb.clone();
+                let a = accept_auth.clone();
+                let s = accept_set.clone();
+                let ac = accept_act.clone();
+                let d = accept_dirty.clone();
+                let h = accept_handle.clone();
+                tokio::spawn(async move {
+                    if let Ok(c) = inc.await {
+                        let _ = handle_client_session(c, r, p, rv, pb, a, s, ac, d, h).await;
+                    }
+                });
+            }
+        });
+
+        let dir_a = tmp.path().join("dev_a");
+        let dir_b = tmp.path().join("dev_b");
+        let dir_c = tmp.path().join("dev_c");
+        std::fs::create_dir_all(&dir_a)?;
+        std::fs::create_dir_all(&dir_b)?;
+        std::fs::create_dir_all(&dir_c)?;
+        std::fs::write(dir_a.join("payload.txt"), b"direct-peer-to-peer-file-copy!")?;
+
+        let (id_a, _ca) = spawn_mock_client(
+            server_addr,
+            tls_id.cert_der.clone(),
+            token.clone(),
+            "Device-A",
+            dir_a.clone(),
+        )
+        .await?;
+        let (id_b, _cb) = spawn_mock_client(
+            server_addr,
+            tls_id.cert_der.clone(),
+            token.clone(),
+            "Device-B",
+            dir_b.clone(),
+        )
+        .await?;
+        let (id_c, _cc) = spawn_mock_client(
+            server_addr,
+            tls_id.cert_der.clone(),
+            token.clone(),
+            "Device-C",
+            dir_c.clone(),
+        )
+        .await?;
+
+        for _ in 0..40 {
+            if registry.len() == 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(registry.len(), 3);
+
+        // 1) Direct Device-A -> Device-B File Copy
+        let conn_a = registry.get(&id_a).unwrap().conn.clone();
+        let conn_b = registry.get(&id_b).unwrap().conn.clone();
+        let conn_c = registry.get(&id_c).unwrap().conn.clone();
+        let status_out = Arc::new(Mutex::new(None));
+        let copy_msg = copy_file_between_clients(
+            conn_a.clone(),
+            "Device-A".into(),
+            "payload.txt".into(),
+            conn_b.clone(),
+            "Device-B".into(),
+            String::new(),
+            status_out,
+            activity.clone(),
+        )
+        .await?;
+        assert!(copy_msg.contains("payload.txt"));
+        assert_eq!(
+            std::fs::read(dir_b.join("payload.txt"))?,
+            b"direct-peer-to-peer-file-copy!"
+        );
+
+        // Echo TCP service reachable from Device-B
+        let echo_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let echo_port = echo_listener.local_addr()?.port();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = echo_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 64];
+                    if let Ok(n) = sock.read(&mut buf).await {
+                        let _ = sock.write_all(&buf[..n]).await;
+                    }
+                });
+            }
+        });
+
+        // 2) Device-A -> Device-B Peer TCP Port Forward
+        start_peer_port_forward(
+            registry.clone(),
+            rev_targets.clone(),
+            peer_bridges.clone(),
+            id_a,
+            0,
+            id_b,
+            "127.0.0.1".to_string(),
+            echo_port,
+            activity.clone(),
+            ui_dirty.clone(),
+        )
+        .await?;
+        let fwd_bridge = peer_bridges
+            .list_summaries()
+            .into_iter()
+            .find(|b| matches!(b.kind, PeerBridgeKind::PortForward { .. }))
+            .unwrap();
+        let mut p2p_tcp = TcpStream::connect(("127.0.0.1", fwd_bridge.listen_port)).await?;
+        p2p_tcp.write_all(b"mesh-port-ping").await?;
+        let mut reply = [0u8; 14];
+        p2p_tcp.read_exact(&mut reply).await?;
+        assert_eq!(&reply, b"mesh-port-ping");
+
+        // 3) Device-A -> Device-B Peer SOCKS5 Proxy
+        start_peer_socks_proxy(
+            registry.clone(),
+            rev_targets.clone(),
+            peer_bridges.clone(),
+            id_a,
+            0,
+            id_b,
+            activity.clone(),
+            ui_dirty.clone(),
+        )
+        .await?;
+        let socks_bridge = peer_bridges
+            .list_summaries()
+            .into_iter()
+            .find(|b| matches!(b.kind, PeerBridgeKind::Socks5Proxy))
+            .unwrap();
+        let mut socks = TcpStream::connect(("127.0.0.1", socks_bridge.listen_port)).await?;
+        socks.write_all(&[0x05, 0x01, 0x00]).await?;
+        let mut auth_rep = [0u8; 2];
+        socks.read_exact(&mut auth_rep).await?;
+        assert_eq!(auth_rep, [0x05, 0x00]);
+        let mut req = vec![0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1];
+        req.extend_from_slice(&echo_port.to_be_bytes());
+        socks.write_all(&req).await?;
+        let mut conn_rep = [0u8; 10];
+        socks.read_exact(&mut conn_rep).await?;
+        assert_eq!(conn_rep[1], 0x00);
+        socks.write_all(b"mesh-socks-ok").await?;
+        let mut socks_echo = [0u8; 13];
+        socks.read_exact(&mut socks_echo).await?;
+        assert_eq!(&socks_echo, b"mesh-socks-ok");
+
+        // 4) 3 Simultaneous Remote Desktop streams (Device-A, Device-B, Device-C at the same time)
+        for conn in [conn_a, conn_b, conn_c] {
+            let (mut s, mut r) = conn.open_bi().await?;
+            send_stream_header(&mut s, &StreamRequest::RemoteDesktop).await?;
+            let mut lb = [0u8; 4];
+            r.read_exact(&mut lb).await?;
+            let mut fb = vec![0u8; u32::from_be_bytes(lb) as usize];
+            r.read_exact(&mut fb).await?;
+            let vf: VideoFrame = bincode::deserialize(&fb)?;
+            assert_eq!(vf.width, 16);
+            assert_eq!(vf.jpeg_data, vec![0xFF, 0xD8, 0xFF, 0xD9]);
+        }
+
+        // Stop both peer bridges cleanly
+        peer_bridges.stop(fwd_bridge.id);
+        peer_bridges.stop(socks_bridge.id);
+        assert!(peer_bridges.list_summaries().is_empty());
+
+        Ok(())
+    }
 }

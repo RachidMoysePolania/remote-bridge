@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["protocol", "relay", "client", "server"]
+members = ["protocol", "relay", "mobile-core", "client", "server"]
 
 [profile.release]
 opt-level = 3

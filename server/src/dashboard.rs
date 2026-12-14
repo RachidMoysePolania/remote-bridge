@@ -1,10 +1,11 @@
 use crate::{
     auth::AuthStore,
     files::RemoteFilesWindow,
+    multirdp::MultiRemoteDesktopWindow,
     net::{
-        send_stream_header, start_clipboard_sync, start_port_forward, start_reverse_port_forward,
-        start_socks5_tunnel, stream_server_camera, stream_server_microphone,
-        upload_files_to_dir_over_quic,
+        send_stream_header, start_clipboard_sync, start_peer_port_forward, start_peer_socks_proxy,
+        start_port_forward, start_reverse_port_forward, start_socks5_tunnel, stream_server_camera,
+        stream_server_microphone, upload_files_to_dir_over_quic,
     },
     os::{
         mono_font_name, mount_webdav_os, open_folder_os, open_url_os, system_font_name,
@@ -14,8 +15,8 @@ use crate::{
     relay::RelayManager,
     state::{
         hash_str, load_app_icon_image, ActivityLevel, ActivityLog, ClientRegistry, ClientSession,
-        ClipboardSyncHandle, PendingRegistry, PortForwardEntry, ReverseForwardEntry,
-        ReverseTargetMap, SettingsStore, MAX_CLIPBOARD_BYTES,
+        ClipboardSyncHandle, PeerBridgeManager, PendingRegistry, PortForwardEntry,
+        ReverseForwardEntry, ReverseTargetMap, SettingsStore, MAX_CLIPBOARD_BYTES,
     },
     terminal::RemoteTerminalWindow,
     tls::ServerTlsIdentity,
@@ -111,12 +112,15 @@ enum ActiveTextField {
     None,
     CustomForward,
     RelayUrl,
+    PeerForward,
+    PeerSocksPort,
 }
 
 pub struct DashboardView {
     registry: ClientRegistry,
     pending_approvals: PendingRegistry,
     reverse_targets: ReverseTargetMap,
+    peer_bridges: PeerBridgeManager,
     auth_store: Arc<AuthStore>,
     settings_store: Arc<SettingsStore>,
     activity: ActivityLog,
@@ -127,6 +131,7 @@ pub struct DashboardView {
     listen_port: u16,
     ui_dirty: Arc<AtomicBool>,
     selected_client: Option<Uuid>,
+    peer_target_client: Option<Uuid>,
     tokio_handle: tokio::runtime::Handle,
     copied_tag: Option<&'static str>,
     status_banner: SharedString,
@@ -137,6 +142,8 @@ pub struct DashboardView {
     show_activity_log: bool,
     custom_fwd_input: String,
     relay_url_input: String,
+    peer_fwd_input: String,
+    peer_socks_port_input: String,
     active_field: ActiveTextField,
     focus_handle: FocusHandle,
 }
@@ -153,6 +160,7 @@ impl DashboardView {
         registry: ClientRegistry,
         pending_approvals: PendingRegistry,
         reverse_targets: ReverseTargetMap,
+        peer_bridges: PeerBridgeManager,
         auth_store: Arc<AuthStore>,
         settings_store: Arc<SettingsStore>,
         activity: ActivityLog,
@@ -268,6 +276,7 @@ impl DashboardView {
             registry,
             pending_approvals,
             reverse_targets,
+            peer_bridges,
             auth_store,
             settings_store,
             activity,
@@ -278,6 +287,7 @@ impl DashboardView {
             listen_port,
             ui_dirty,
             selected_client: None,
+            peer_target_client: None,
             tokio_handle,
             copied_tag: None,
             status_banner: format!(
@@ -293,6 +303,8 @@ impl DashboardView {
             show_activity_log: false,
             custom_fwd_input: String::new(),
             relay_url_input: initial_relay_url,
+            peer_fwd_input: String::new(),
+            peer_socks_port_input: "1080".to_string(),
             active_field: ActiveTextField::None,
             focus_handle,
         }
@@ -330,6 +342,7 @@ impl DashboardView {
             self.registry.clone(),
             self.pending_approvals.clone(),
             self.reverse_targets.clone(),
+            self.peer_bridges.clone(),
             self.auth_store.clone(),
             self.settings_store.clone(),
             self.activity.clone(),
@@ -1001,6 +1014,7 @@ impl DashboardView {
             let title_name = info.hostname.clone();
 
             let bounds = Bounds::centered(None, size(px(860.0), px(600.0)), cx);
+            let reg = self.registry.clone();
             let _ = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -1010,10 +1024,165 @@ impl DashboardView {
                     }),
                     ..Default::default()
                 },
-                |_, cx| cx.new(|cx| RemoteFilesWindow::new(info, conn, handle, activity, cx)),
+                |_, cx| cx.new(|cx| RemoteFilesWindow::new(info, conn, reg, handle, activity, cx)),
             );
 
             self.status_banner = format!("Explorador QUIC abierto para {}", title_name).into();
+            cx.notify();
+        }
+    }
+
+    fn open_multi_rdp_wall(&mut self, cx: &mut Context<Self>) {
+        let mut ids: Vec<(String, Uuid)> = self
+            .registry
+            .iter()
+            .map(|e| (e.info.hostname.clone(), *e.key()))
+            .collect();
+        ids.sort_by(|a, b| a.0.cmp(&b.0));
+        let initial_ids: Vec<Uuid> = ids.into_iter().take(4).map(|(_, id)| id).collect();
+
+        if initial_ids.is_empty() {
+            self.status_banner = "Conecta al menos 1 equipo para abrir Multi-Control.".into();
+            cx.notify();
+            return;
+        }
+
+        let reg = self.registry.clone();
+        let handle = self.tokio_handle.clone();
+        let act = self.activity.clone();
+        let count = initial_ids.len();
+        let bounds = Bounds::centered(None, size(px(1440.0), px(900.0)), cx);
+        let _ = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some(format!("Remote Bridge — Multi-Control ({} pantallas)", count).into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            |window, cx| {
+                cx.new(|cx| MultiRemoteDesktopWindow::new(reg, handle, act, initial_ids, window, cx))
+            },
+        );
+        self.activity.push(
+            ActivityLevel::Info,
+            format!("Muro Multi-Control abierto ({} equipos simultáneos)", count),
+        );
+        self.status_banner = format!("Muro Multi-Control abierto con {} equipo(s)", count).into();
+        cx.notify();
+    }
+
+    fn submit_peer_port_forward(&mut self, listen_client_id: Uuid, cx: &mut Context<Self>) {
+        let Some(target_client_id) = self.peer_target_client else {
+            self.status_banner = "Selecciona un dispositivo destino primero.".into();
+            cx.notify();
+            return;
+        };
+        let parsed = parse_direct_forward_spec(&self.peer_fwd_input);
+        let (pref_listen, target_host, target_port) = match parsed {
+            Ok(v) => v,
+            Err(e) => {
+                self.status_banner = format!("Formato P2P inválido: {}", e).into();
+                cx.notify();
+                return;
+            }
+        };
+        let listen_port = pref_listen.unwrap_or(target_port);
+        self.peer_fwd_input.clear();
+        self.active_field = ActiveTextField::None;
+        self.status_banner = format!(
+            "Creando reenvío P2P :{} → {}:{}...",
+            listen_port, target_host, target_port
+        )
+        .into();
+        cx.notify();
+
+        let reg = self.registry.clone();
+        let rev = self.reverse_targets.clone();
+        let pb = self.peer_bridges.clone();
+        let act = self.activity.clone();
+        let dirty = self.ui_dirty.clone();
+        let status_out = self.async_status.clone();
+        self.tokio_handle.spawn(async move {
+            let msg = match start_peer_port_forward(
+                reg,
+                rev,
+                pb,
+                listen_client_id,
+                listen_port,
+                target_client_id,
+                target_host,
+                target_port,
+                act,
+                dirty,
+            )
+            .await
+            {
+                Ok(m) => m,
+                Err(e) => format!("Error en reenvío P2P: {}", e),
+            };
+            if let Ok(mut st) = status_out.lock() {
+                *st = Some(msg);
+            }
+        });
+    }
+
+    fn submit_peer_socks_proxy(&mut self, listen_client_id: Uuid, cx: &mut Context<Self>) {
+        let Some(exit_client_id) = self.peer_target_client else {
+            self.status_banner = "Selecciona un dispositivo de salida primero.".into();
+            cx.notify();
+            return;
+        };
+        let listen_port: u16 = match self.peer_socks_port_input.trim().parse() {
+            Ok(p) if p > 0 => p,
+            _ => {
+                self.status_banner = "Ingresa un puerto SOCKS5 válido (ej. 1080).".into();
+                cx.notify();
+                return;
+            }
+        };
+        self.active_field = ActiveTextField::None;
+        self.status_banner = format!("Iniciando Proxy SOCKS5 P2P en :{}...", listen_port).into();
+        cx.notify();
+
+        let reg = self.registry.clone();
+        let rev = self.reverse_targets.clone();
+        let pb = self.peer_bridges.clone();
+        let act = self.activity.clone();
+        let dirty = self.ui_dirty.clone();
+        let status_out = self.async_status.clone();
+        self.tokio_handle.spawn(async move {
+            let msg = match start_peer_socks_proxy(
+                reg,
+                rev,
+                pb,
+                listen_client_id,
+                listen_port,
+                exit_client_id,
+                act,
+                dirty,
+            )
+            .await
+            {
+                Ok(m) => m,
+                Err(e) => format!("Error en Proxy P2P: {}", e),
+            };
+            if let Ok(mut st) = status_out.lock() {
+                *st = Some(msg);
+            }
+        });
+    }
+
+    fn stop_peer_bridge(&mut self, bridge_id: u64, cx: &mut Context<Self>) {
+        if let Some(entry) = self.peer_bridges.stop(bridge_id) {
+            self.reverse_targets.remove(&bridge_id);
+            let msg = format!(
+                "Puente P2P #{} detenido ({} → {})",
+                bridge_id, entry.listen_hostname, entry.target_hostname
+            );
+            self.activity.push(ActivityLevel::Info, msg.clone());
+            self.status_banner = msg.into();
             cx.notify();
         }
     }
@@ -1163,6 +1332,28 @@ impl DashboardView {
                                         rgb(0xa1a1aa)
                                     })
                                     .child(format!("{}", client_count)),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-open-multi-wall")
+                                    .whitespace_nowrap()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_md()
+                                    .bg(if client_count > 0 {
+                                        rgb(0x0284c7)
+                                    } else {
+                                        rgb(0x27272a)
+                                    })
+                                    .hover(|s| s.bg(rgb(0x0369a1)))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xffffff))
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.open_multi_rdp_wall(cx);
+                                    }))
+                                    .child("Multi"),
                             )
                             .child(
                                 div()
@@ -1964,7 +2155,7 @@ impl DashboardView {
             .child(label.to_string())
     }
 
-    fn render_main_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_main_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let selected = self
             .selected_client
             .and_then(|id| self.registry.get(&id).map(|e| e.value().clone()));
@@ -2330,6 +2521,7 @@ impl DashboardView {
                                     )),
                             ),
                     )
+                    .child(self.peer_mesh_card(id, &client.info.hostname, cx))
             }
             None => div()
                 .size_full()
@@ -3490,6 +3682,321 @@ impl DashboardView {
             .into_any_element()
     }
 
+    fn peer_mesh_card(
+        &mut self,
+        client_id: Uuid,
+        client_hostname: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut peers: Vec<(Uuid, String)> = self
+            .registry
+            .iter()
+            .filter(|e| *e.key() != client_id)
+            .map(|e| (*e.key(), e.info.hostname.clone()))
+            .collect();
+        peers.sort_by(|a, b| a.1.cmp(&b.1));
+
+        if let Some(sel) = self.peer_target_client {
+            if sel == client_id || !peers.iter().any(|(pid, _)| *pid == sel) {
+                self.peer_target_client = peers.first().map(|(pid, _)| *pid);
+            }
+        } else {
+            self.peer_target_client = peers.first().map(|(pid, _)| *pid);
+        }
+
+        let selected_peer = self.peer_target_client;
+        let selected_peer_name = selected_peer
+            .and_then(|pid| peers.iter().find(|(id, _)| *id == pid).map(|(_, n)| n.clone()))
+            .unwrap_or_else(|| "Ninguno".to_string());
+
+        let active_bridges = self.peer_bridges.list_summaries();
+        let fwd_focused = self.active_field == ActiveTextField::PeerForward;
+        let socks_focused = self.active_field == ActiveTextField::PeerSocksPort;
+        let fwd_placeholder = if self.peer_fwd_input.is_empty() {
+            if fwd_focused {
+                "|".to_string()
+            } else {
+                "8080->127.0.0.1:8080 o 5432".to_string()
+            }
+        } else if fwd_focused {
+            format!("{}|", self.peer_fwd_input)
+        } else {
+            self.peer_fwd_input.clone()
+        };
+        let socks_placeholder = if self.peer_socks_port_input.is_empty() {
+            if socks_focused {
+                "|".to_string()
+            } else {
+                "1080".to_string()
+            }
+        } else if socks_focused {
+            format!("{}|", self.peer_socks_port_input)
+        } else {
+            self.peer_socks_port_input.clone()
+        };
+
+        div()
+            .w_full()
+            .min_w(px(0.0))
+            .p_4()
+            .rounded_xl()
+            .bg(rgb(0x141418))
+            .border_1()
+            .border_color(rgb(0x27272a))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(0xf4f4f5))
+                            .child("Puentes entre Dispositivos (Multi-Device Mesh)"),
+                    )
+                    .child(
+                        div()
+                            .id("btn-mesh-multi-wall")
+                            .px_2p5()
+                            .py_1()
+                            .rounded_md()
+                            .bg(rgb(0x0284c7))
+                            .hover(|s| s.bg(rgb(0x0369a1)))
+                            .cursor_pointer()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xffffff))
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.open_multi_rdp_wall(cx);
+                            }))
+                            .child("Abrir Multi-Control (4 Pantallas)"),
+                    ),
+            )
+            .when(peers.is_empty(), |this| {
+                this.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0x71717a))
+                        .child("Conecta 2 o más dispositivos para copiar archivos entre ellos, crear reenvíos de puertos P2P o enrutar tráfico por Proxy SOCKS5 entre dispositivos."),
+                )
+            })
+            .when(!peers.is_empty(), |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0xa1a1aa))
+                                .child(format!("Desde {} hacia:", client_hostname)),
+                        )
+                        .children(peers.into_iter().map(|(pid, pname)| {
+                            let active = selected_peer == Some(pid);
+                            div()
+                                .id(SharedString::from(format!("mesh-dst-{}", pid)))
+                                .px_2()
+                                .py_0p5()
+                                .rounded_md()
+                                .bg(if active { rgb(0x0284c7) } else { rgb(0x27272a) })
+                                .hover(|s| s.bg(if active { rgb(0x0369a1) } else { rgb(0x3f3f46) }))
+                                .cursor_pointer()
+                                .text_xs()
+                                .text_color(rgb(0xffffff))
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.peer_target_client = Some(pid);
+                                    cx.notify();
+                                }))
+                                .child(pname)
+                        })),
+                )
+                .child(
+                    // Peer Port Forward row
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("peer-fwd-input")
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .px_3()
+                                .py_1p5()
+                                .rounded_lg()
+                                .bg(rgb(0x09090b))
+                                .border_1()
+                                .border_color(if fwd_focused {
+                                    rgb(0x38bdf8)
+                                } else {
+                                    rgb(0x27272a)
+                                })
+                                .cursor_text()
+                                .font_family(mono_font_name())
+                                .text_xs()
+                                .truncate()
+                                .text_color(if self.peer_fwd_input.is_empty() {
+                                    rgb(0x71717a)
+                                } else {
+                                    rgb(0xffffff)
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|view, _ev: &MouseDownEvent, window, cx| {
+                                        view.active_field = ActiveTextField::PeerForward;
+                                        window.focus(&view.focus_handle, cx);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(fwd_placeholder),
+                        )
+                        .child(
+                            div()
+                                .id("btn-start-peer-fwd")
+                                .flex_shrink_0()
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded_md()
+                                .bg(rgb(0x0284c7))
+                                .hover(|s| s.bg(rgb(0x0369a1)))
+                                .cursor_pointer()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xffffff))
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.submit_peer_port_forward(client_id, cx);
+                                }))
+                                .child(format!("Puerto → {}", selected_peer_name)),
+                        ),
+                )
+                .child(
+                    // Peer SOCKS5 Proxy row
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0xa1a1aa))
+                                .child("Puerto SOCKS5 local:"),
+                        )
+                        .child(
+                            div()
+                                .id("peer-socks-input")
+                                .w(px(90.0))
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded_lg()
+                                .bg(rgb(0x09090b))
+                                .border_1()
+                                .border_color(if socks_focused {
+                                    rgb(0x22c55e)
+                                } else {
+                                    rgb(0x27272a)
+                                })
+                                .cursor_text()
+                                .font_family(mono_font_name())
+                                .text_xs()
+                                .text_color(rgb(0xffffff))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|view, _ev: &MouseDownEvent, window, cx| {
+                                        view.active_field = ActiveTextField::PeerSocksPort;
+                                        window.focus(&view.focus_handle, cx);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(socks_placeholder),
+                        )
+                        .child(
+                            div()
+                                .id("btn-start-peer-socks")
+                                .flex_shrink_0()
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded_md()
+                                .bg(rgb(0x16a34a))
+                                .hover(|s| s.bg(rgb(0x15803d)))
+                                .cursor_pointer()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xffffff))
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.submit_peer_socks_proxy(client_id, cx);
+                                }))
+                                .child(format!("Proxy SOCKS5 vía {}", selected_peer_name)),
+                        ),
+                )
+            })
+            .children(active_bridges.into_iter().map(|b| {
+                let bid = b.id;
+                let desc = match b.kind {
+                    protocol::PeerBridgeKind::PortForward {
+                        target_host,
+                        target_port,
+                    } => format!(
+                        "TCP {}:{}  →  {} ({}:{})",
+                        b.listen_hostname, b.listen_port, b.target_hostname, target_host, target_port
+                    ),
+                    protocol::PeerBridgeKind::Socks5Proxy => format!(
+                        "SOCKS5 {}:{}  →  salida por {}",
+                        b.listen_hostname, b.listen_port, b.target_hostname
+                    ),
+                };
+                div()
+                    .w_full()
+                    .px_3()
+                    .py_2()
+                    .rounded_lg()
+                    .bg(rgb(0x09090b))
+                    .border_1()
+                    .border_color(rgb(0x27272a))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .font_family(mono_font_name())
+                            .text_xs()
+                            .text_color(rgb(0x34d399))
+                            .child(desc),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("stop-pbridge-{}", bid)))
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .bg(rgb(0x7f1d1d))
+                            .hover(|s| s.bg(rgb(0x991b1b)))
+                            .cursor_pointer()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xffffff))
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.stop_peer_bridge(bid, cx);
+                            }))
+                            .child("Detener"),
+                    )
+            }))
+            .into_any_element()
+    }
+
     fn action_button(
         &self,
         id: &'static str,
@@ -3541,6 +4048,10 @@ impl Render for DashboardView {
                         match active {
                             ActiveTextField::CustomForward => view.custom_fwd_input.push_str(clean),
                             ActiveTextField::RelayUrl => view.relay_url_input.push_str(clean),
+                            ActiveTextField::PeerForward => view.peer_fwd_input.push_str(clean),
+                            ActiveTextField::PeerSocksPort => {
+                                view.peer_socks_port_input.push_str(clean)
+                            }
                             ActiveTextField::None => {}
                         }
                         cx.notify();
@@ -3558,6 +4069,16 @@ impl Render for DashboardView {
                             view.active_field = ActiveTextField::None;
                             view.toggle_global_relay(cx);
                         }
+                        ActiveTextField::PeerForward => {
+                            if let Some(id) = view.selected_client {
+                                view.submit_peer_port_forward(id, cx);
+                            }
+                        }
+                        ActiveTextField::PeerSocksPort => {
+                            if let Some(id) = view.selected_client {
+                                view.submit_peer_socks_proxy(id, cx);
+                            }
+                        }
                         ActiveTextField::None => {}
                     },
                     "backspace" => {
@@ -3567,6 +4088,12 @@ impl Render for DashboardView {
                             }
                             ActiveTextField::RelayUrl => {
                                 view.relay_url_input.pop();
+                            }
+                            ActiveTextField::PeerForward => {
+                                view.peer_fwd_input.pop();
+                            }
+                            ActiveTextField::PeerSocksPort => {
+                                view.peer_socks_port_input.pop();
                             }
                             ActiveTextField::None => {}
                         }
@@ -3591,6 +4118,19 @@ impl Render for DashboardView {
                                             if view.relay_url_input.len() < 180 =>
                                         {
                                             view.relay_url_input.push_str(kc);
+                                            cx.notify();
+                                        }
+                                        ActiveTextField::PeerForward
+                                            if view.peer_fwd_input.len() < 64 =>
+                                        {
+                                            view.peer_fwd_input.push_str(kc);
+                                            cx.notify();
+                                        }
+                                        ActiveTextField::PeerSocksPort
+                                            if view.peer_socks_port_input.len() < 5
+                                                && kc.chars().all(|c| c.is_ascii_digit()) =>
+                                        {
+                                            view.peer_socks_port_input.push_str(kc);
                                             cx.notify();
                                         }
                                         _ => {}

@@ -1,0 +1,567 @@
+import Foundation
+import SwiftUI
+
+#if canImport(UIKit)
+import UIKit
+#endif
+
+#if canImport(RemoteBridgeMobileFFI)
+import RemoteBridgeMobileFFI
+#endif
+
+/// Thread-safe handle wrapper for the C-ABI `RbEngine` pointer from `mobile-core`.
+private final class EngineBox: @unchecked Sendable {
+    #if canImport(RemoteBridgeMobileFFI)
+    let ptr: OpaquePointer?
+    init(dataDir: String, sharedDir: String, deviceName: String) {
+        self.ptr = rb_engine_new(dataDir, sharedDir, deviceName, "ios")
+    }
+    deinit {
+        if let p = ptr {
+            rb_engine_free(p)
+        }
+    }
+    #else
+    init(dataDir: String, sharedDir: String, deviceName: String) {}
+    #endif
+}
+
+@MainActor
+final class BridgeViewModel: ObservableObject {
+    // Connection form
+    @Published var targetInput: String = "auto"
+    @Published var tokenInput: String = ""
+    @Published var fingerprintInput: String = ""
+    @Published var trustNewCert: Bool = false
+    @Published var enableClientMode: Bool = true
+    @Published var enableControllerMode: Bool = true
+
+    // Runtime state
+    @Published var status: MobileStatus = MobileStatus()
+    @Published var bannerMessage: String? = nil
+    @Published var isBusy: Bool = false
+    @Published var rustCoreLinked: Bool = false
+
+    // Controller state
+    @Published var clients: [RemoteClient] = []
+    @Published var selectedClientId: String? = nil
+
+    // Remote Desktop state
+    @Published var rdpJpegData: Data? = nil
+    @Published var rdpQuality: String = "auto"
+
+    // Terminal state
+    @Published var terminalText: String = ""
+
+    // Remote Files state
+    @Published var currentRemotePath: String = ""
+    @Published var remoteFiles: [RemoteFileEntry] = []
+    @Published var lastDownloadedFileURL: URL? = nil
+
+    let sharedDirURL: URL
+    private let downloadsDirURL: URL
+    private let engineBox: EngineBox
+    private var pollTask: Task<Void, Never>? = nil
+    private var rdpTask: Task<Void, Never>? = nil
+    private var lastLocalClipboard: String = ""
+
+    init() {
+        let fm = FileManager.default
+        let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? fm.temporaryDirectory
+        let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? docs
+
+        let dataDir = appSupport.appendingPathComponent("RemoteBridgeData", isDirectory: true)
+        let sharedDir = docs.appendingPathComponent("RemoteBridgeShared", isDirectory: true)
+        let downloadsDir = docs.appendingPathComponent("RemoteBridgeDownloads", isDirectory: true)
+        try? fm.createDirectory(at: dataDir, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: sharedDir, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: downloadsDir, withIntermediateDirectories: true)
+
+        self.sharedDirURL = sharedDir
+        self.downloadsDirURL = downloadsDir
+
+        #if canImport(UIKit)
+        UIDevice.current.isBatteryMonitoringEnabled = true
+        let devName = UIDevice.current.name
+        #else
+        let devName = Host.current().localizedName ?? "Apple Device"
+        #endif
+
+        self.engineBox = EngineBox(
+            dataDir: dataDir.path,
+            sharedDir: sharedDir.path,
+            deviceName: devName
+        )
+
+        #if canImport(RemoteBridgeMobileFFI)
+        self.rustCoreLinked = (self.engineBox.ptr != nil)
+        #else
+        self.rustCoreLinked = false
+        self.bannerMessage = "UI preview build (no XCFramework linked). Run build-xcframework.sh on macOS or download the CI XCFramework artifact into mobile/ios/Frameworks/."
+        #endif
+
+        startPolling()
+    }
+
+    deinit {
+        pollTask?.cancel()
+        rdpTask?.cancel()
+    }
+
+    private func startPolling() {
+        #if canImport(RemoteBridgeMobileFFI)
+        let box = self.engineBox
+        pollTask = Task { [weak self] in
+            var tick = 0
+            while !Task.isCancelled {
+                guard let self else { break }
+                if let ptr = box.ptr {
+                    if let json = Self.takeCString(rb_status_json(ptr)),
+                       let env = try? JSONDecoder().decode(FfiEnvelope<MobileStatus>.self, from: Data(json.utf8)),
+                       let st = env.data {
+                        self.status = st
+                    }
+
+                    if self.status.client_connected && tick % 6 == 0 {
+                        self.pushDeviceTelemetry()
+                    }
+
+                    if self.status.client_connected {
+                        if let incoming = Self.takeCString(rb_poll_incoming_clipboard(ptr)),
+                           incoming != self.lastLocalClipboard {
+                            self.lastLocalClipboard = incoming
+                            self.writeSystemClipboard(incoming)
+                        }
+                        if tick % 4 == 0,
+                           let current = self.readSystemClipboard(),
+                           !current.isEmpty,
+                           current != self.lastLocalClipboard {
+                            self.lastLocalClipboard = current
+                            rb_push_local_clipboard(ptr, current)
+                        }
+                    }
+
+                    if self.status.terminal_active,
+                       let chunk = Self.takeCString(rb_terminal_poll_output(ptr)),
+                       !chunk.isEmpty {
+                        let combined = self.terminalText + chunk
+                        if combined.count > 40_000 {
+                            self.terminalText = String(combined.suffix(40_000))
+                        } else {
+                            self.terminalText = combined
+                        }
+                    }
+                }
+                tick += 1
+                try? await Task.sleep(nanoseconds: 500_000_000)
+            }
+        }
+
+        rdpTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { break }
+                if self.status.rdp_active, let ptr = box.ptr {
+                    let buf = rb_rdp_poll_jpeg(ptr)
+                    if let rawPtr = buf.ptr, buf.len > 0 {
+                        let data = Data(bytes: rawPtr, count: buf.len)
+                        rb_free_bytes(buf)
+                        self.rdpJpegData = data
+                    }
+                    try? await Task.sleep(nanoseconds: 33_000_000)
+                } else {
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                }
+            }
+        }
+        #endif
+    }
+
+    #if canImport(RemoteBridgeMobileFFI)
+    private static func takeCString(_ ptr: UnsafeMutablePointer<CChar>?) -> String? {
+        guard let ptr else { return nil }
+        defer { rb_free_string(ptr) }
+        return String(cString: ptr)
+    }
+    #endif
+
+    private func pushDeviceTelemetry() {
+        #if canImport(RemoteBridgeMobileFFI)
+        guard let ptr = engineBox.ptr else { return }
+        let memTotalMb = ProcessInfo.processInfo.physicalMemory / (1024 * 1024)
+        let attrs = try? FileManager.default.attributesOfFileSystem(forPath: NSHomeDirectory())
+        let diskTotalGb = ((attrs?[.systemSize] as? UInt64) ?? 0) / (1024 * 1024 * 1024)
+        let diskFreeGb = ((attrs?[.systemFreeSize] as? UInt64) ?? 0) / (1024 * 1024 * 1024)
+
+        var batteryPct: Int32 = -1
+        var charging: Int32 = -1
+        #if canImport(UIKit)
+        let level = UIDevice.current.batteryLevel
+        if level >= 0 {
+            batteryPct = Int32(min(100, max(0, Int(level * 100))))
+        }
+        switch UIDevice.current.batteryState {
+        case .charging, .full: charging = 1
+        case .unplugged: charging = 0
+        default: charging = -1
+        }
+        #endif
+
+        rb_update_telemetry(
+            ptr,
+            0.0,
+            0,
+            memTotalMb,
+            diskFreeGb,
+            diskTotalGb,
+            batteryPct,
+            charging
+        )
+        #endif
+    }
+
+    private func readSystemClipboard() -> String? {
+        #if canImport(UIKit)
+        return UIPasteboard.general.string
+        #else
+        return nil
+        #endif
+    }
+
+    private func writeSystemClipboard(_ text: String) {
+        #if canImport(UIKit)
+        UIPasteboard.general.string = text
+        #endif
+    }
+
+    func connect() {
+        #if canImport(RemoteBridgeMobileFFI)
+        guard let ptr = engineBox.ptr else {
+            bannerMessage = "Rust mobile-core engine not initialized"
+            return
+        }
+        let target = targetInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let token = tokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fp = fingerprintInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trust = trustNewCert
+        let cMode = enableClientMode
+        let ctrlMode = enableControllerMode
+
+        isBusy = true
+        bannerMessage = "Connecting to \(target)..."
+
+        let box = self.engineBox
+        Task.detached { [weak self] in
+            let raw = box.ptr.flatMap { p in
+                Self.takeCString(rb_connect(p, target, token, fp, trust, cMode, ctrlMode))
+            } ?? "{\"ok\":false,\"error\":\"Engine unavailable\"}"
+
+            let env = try? JSONDecoder().decode(FfiEnvelope<String>.self, from: Data(raw.utf8))
+            await MainActor.run {
+                guard let self else { return }
+                self.isBusy = false
+                if let env, env.ok {
+                    self.bannerMessage = env.data ?? "Connected"
+                    if ctrlMode { self.refreshClients() }
+                } else {
+                    self.bannerMessage = "Error: \(env?.error ?? raw)"
+                }
+            }
+        }
+        #else
+        bannerMessage = "Add RemoteBridgeMobileFFI.xcframework to mobile/ios/Frameworks/ to enable live QUIC connections."
+        #endif
+    }
+
+    func disconnect() {
+        #if canImport(RemoteBridgeMobileFFI)
+        let box = self.engineBox
+        Task.detached {
+            if let ptr = box.ptr {
+                rb_disconnect(ptr)
+            }
+        }
+        #endif
+        clients = []
+        selectedClientId = nil
+        rdpJpegData = nil
+        remoteFiles = []
+        bannerMessage = "Disconnected"
+    }
+
+    func refreshClients() {
+        #if canImport(RemoteBridgeMobileFFI)
+        let box = self.engineBox
+        Task.detached { [weak self] in
+            guard let ptr = box.ptr,
+                  let raw = Self.takeCString(rb_list_clients_json(ptr)) else { return }
+            let env = try? JSONDecoder().decode(FfiEnvelope<[RemoteClient]>.self, from: Data(raw.utf8))
+            await MainActor.run {
+                guard let self else { return }
+                if let env, env.ok, let list = env.data {
+                    self.clients = list
+                    if self.selectedClientId == nil, let first = list.first {
+                        self.selectedClientId = first.id
+                    }
+                } else {
+                    self.bannerMessage = "List devices failed: \(env?.error ?? raw)"
+                }
+            }
+        }
+        #endif
+    }
+
+    func selectClient(_ id: String) {
+        selectedClientId = id
+        currentRemotePath = ""
+        remoteFiles = []
+    }
+
+    func sendPower(targetId: String, action: String) {
+        #if canImport(RemoteBridgeMobileFFI)
+        let box = self.engineBox
+        Task.detached { [weak self] in
+            guard let ptr = box.ptr,
+                  let raw = Self.takeCString(rb_send_power(ptr, targetId, action)) else { return }
+            let env = try? JSONDecoder().decode(FfiEnvelope<String>.self, from: Data(raw.utf8))
+            await MainActor.run {
+                self?.bannerMessage = (env?.ok == true)
+                    ? (env?.data ?? "Power command sent")
+                    : "Power failed: \(env?.error ?? raw)"
+            }
+        }
+        #endif
+    }
+
+    func openRdp(targetId: String) {
+        selectedClientId = targetId
+        #if canImport(RemoteBridgeMobileFFI)
+        let box = self.engineBox
+        Task.detached { [weak self] in
+            guard let ptr = box.ptr,
+                  let raw = Self.takeCString(rb_rdp_open(ptr, targetId)) else { return }
+            let env = try? JSONDecoder().decode(FfiEnvelope<String>.self, from: Data(raw.utf8))
+            await MainActor.run {
+                self?.bannerMessage = (env?.ok == true)
+                    ? "Remote Desktop started"
+                    : "RDP failed: \(env?.error ?? raw)"
+            }
+        }
+        #endif
+    }
+
+    func closeRdp() {
+        #if canImport(RemoteBridgeMobileFFI)
+        let box = self.engineBox
+        Task.detached {
+            if let ptr = box.ptr { rb_rdp_close(ptr) }
+        }
+        #endif
+        rdpJpegData = nil
+    }
+
+    func rdpTap(xNorm: Float, yNorm: Float, rightClick: Bool = false) {
+        #if canImport(RemoteBridgeMobileFFI)
+        let box = self.engineBox
+        let btn: UInt8 = rightClick ? 1 : 0
+        Task.detached {
+            guard let ptr = box.ptr else { return }
+            rb_rdp_mouse_move(ptr, xNorm, yNorm)
+            rb_rdp_mouse_button(ptr, btn, true)
+            try? await Task.sleep(nanoseconds: 35_000_000)
+            rb_rdp_mouse_button(ptr, btn, false)
+        }
+        #endif
+    }
+
+    func rdpMove(xNorm: Float, yNorm: Float) {
+        #if canImport(RemoteBridgeMobileFFI)
+        let box = self.engineBox
+        Task.detached {
+            if let ptr = box.ptr { rb_rdp_mouse_move(ptr, xNorm, yNorm) }
+        }
+        #endif
+    }
+
+    func rdpScroll(dx: Float, dy: Float) {
+        #if canImport(RemoteBridgeMobileFFI)
+        let box = self.engineBox
+        Task.detached {
+            if let ptr = box.ptr { rb_rdp_scroll(ptr, dx, dy) }
+        }
+        #endif
+    }
+
+    func rdpSendText(_ text: String) {
+        guard !text.isEmpty else { return }
+        #if canImport(RemoteBridgeMobileFFI)
+        let box = self.engineBox
+        Task.detached {
+            if let ptr = box.ptr { rb_rdp_send_text(ptr, text) }
+        }
+        #endif
+    }
+
+    func rdpSpecialKey(_ keyName: String) {
+        #if canImport(RemoteBridgeMobileFFI)
+        let box = self.engineBox
+        Task.detached {
+            if let ptr = box.ptr { rb_rdp_special_key(ptr, keyName) }
+        }
+        #endif
+    }
+
+    func setRdpQuality(_ quality: String) {
+        rdpQuality = quality
+        #if canImport(RemoteBridgeMobileFFI)
+        let box = self.engineBox
+        Task.detached {
+            if let ptr = box.ptr { rb_rdp_set_quality(ptr, quality) }
+        }
+        #endif
+    }
+
+    func openTerminal(targetId: String) {
+        selectedClientId = targetId
+        terminalText = ""
+        #if canImport(RemoteBridgeMobileFFI)
+        let box = self.engineBox
+        Task.detached { [weak self] in
+            guard let ptr = box.ptr,
+                  let raw = Self.takeCString(rb_terminal_open(ptr, targetId)) else { return }
+            let env = try? JSONDecoder().decode(FfiEnvelope<String>.self, from: Data(raw.utf8))
+            await MainActor.run {
+                self?.bannerMessage = (env?.ok == true)
+                    ? "Terminal session opened"
+                    : "Terminal failed: \(env?.error ?? raw)"
+            }
+        }
+        #endif
+    }
+
+    func sendTerminalCommand(_ cmd: String) {
+        let trimmed = cmd.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        #if canImport(RemoteBridgeMobileFFI)
+        let box = self.engineBox
+        Task.detached { [weak self] in
+            guard let ptr = box.ptr,
+                  let raw = Self.takeCString(rb_terminal_send(ptr, trimmed)) else { return }
+            let env = try? JSONDecoder().decode(FfiEnvelope<Bool>.self, from: Data(raw.utf8))
+            if env?.ok != true {
+                await MainActor.run {
+                    self?.bannerMessage = "Terminal error: \(env?.error ?? raw)"
+                }
+            }
+        }
+        #endif
+    }
+
+    func interruptTerminal() {
+        #if canImport(RemoteBridgeMobileFFI)
+        let box = self.engineBox
+        Task.detached {
+            if let ptr = box.ptr {
+                _ = Self.takeCString(rb_terminal_interrupt(ptr))
+            }
+        }
+        #endif
+    }
+
+    func closeTerminal() {
+        #if canImport(RemoteBridgeMobileFFI)
+        let box = self.engineBox
+        Task.detached {
+            if let ptr = box.ptr { rb_terminal_close(ptr) }
+        }
+        #endif
+    }
+
+    func loadRemoteFiles(relPath: String? = nil) {
+        guard let targetId = selectedClientId else { return }
+        let pathToLoad = relPath ?? currentRemotePath
+        #if canImport(RemoteBridgeMobileFFI)
+        let box = self.engineBox
+        Task.detached { [weak self] in
+            guard let ptr = box.ptr,
+                  let raw = Self.takeCString(rb_list_remote_files_json(ptr, targetId, pathToLoad)) else { return }
+            let env = try? JSONDecoder().decode(FfiEnvelope<FileListEnumPayload>.self, from: Data(raw.utf8))
+            await MainActor.run {
+                guard let self else { return }
+                if let okPayload = env?.data?.Ok {
+                    self.currentRemotePath = okPayload.rel_path
+                    self.remoteFiles = okPayload.entries
+                } else {
+                    let errMsg = env?.data?.Err ?? env?.error ?? raw
+                    self.bannerMessage = "Files failed: \(errMsg)"
+                }
+            }
+        }
+        #endif
+    }
+
+    func downloadRemoteFile(_ entry: RemoteFileEntry) {
+        guard let targetId = selectedClientId else { return }
+        let rel = currentRemotePath.isEmpty ? entry.name : "\(currentRemotePath)/\(entry.name)"
+        let dest = downloadsDirURL.appendingPathComponent(entry.name)
+        bannerMessage = "Downloading \(entry.name)..."
+        #if canImport(RemoteBridgeMobileFFI)
+        let box = self.engineBox
+        Task.detached { [weak self] in
+            guard let ptr = box.ptr,
+                  let raw = Self.takeCString(rb_download_remote_file(ptr, targetId, rel, dest.path)) else { return }
+            let env = try? JSONDecoder().decode(FfiEnvelope<UInt64>.self, from: Data(raw.utf8))
+            await MainActor.run {
+                guard let self else { return }
+                if let env, env.ok, let bytes = env.data {
+                    self.lastDownloadedFileURL = dest
+                    self.bannerMessage = "Downloaded \(entry.name) (\(formatByteSize(bytes)))"
+                } else {
+                    self.bannerMessage = "Download failed: \(env?.error ?? raw)"
+                }
+            }
+        }
+        #endif
+    }
+
+    func uploadLocalFile(url: URL) {
+        guard let targetId = selectedClientId else { return }
+        let relDir = currentRemotePath
+        let accessed = url.startAccessingSecurityScopedResource()
+        let tempCopy = FileManager.default.temporaryDirectory.appendingPathComponent(url.lastPathComponent)
+        do {
+            if FileManager.default.fileExists(atPath: tempCopy.path) {
+                try FileManager.default.removeItem(at: tempCopy)
+            }
+            try FileManager.default.copyItem(at: url, to: tempCopy)
+        } catch {
+            if accessed { url.stopAccessingSecurityScopedResource() }
+            bannerMessage = "Could not read file: \(error.localizedDescription)"
+            return
+        }
+        if accessed { url.stopAccessingSecurityScopedResource() }
+
+        bannerMessage = "Uploading \(tempCopy.lastPathComponent)..."
+        #if canImport(RemoteBridgeMobileFFI)
+        let box = self.engineBox
+        Task.detached { [weak self] in
+            defer { try? FileManager.default.removeItem(at: tempCopy) }
+            guard let ptr = box.ptr,
+                  let raw = Self.takeCString(rb_upload_remote_file(ptr, targetId, relDir, tempCopy.path)) else { return }
+            let env = try? JSONDecoder().decode(FfiEnvelope<String>.self, from: Data(raw.utf8))
+            await MainActor.run {
+                guard let self else { return }
+                if let env, env.ok {
+                    self.bannerMessage = env.data ?? "Uploaded"
+                    self.loadRemoteFiles(relPath: relDir)
+                } else {
+                    self.bannerMessage = "Upload failed: \(env?.error ?? raw)"
+                }
+            }
+        }
+        #else
+        try? FileManager.default.removeItem(at: tempCopy)
+        #endif
+    }
+}

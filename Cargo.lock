@@ -3753,6 +3753,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "mobile-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bincode",
+ "image",
+ "jni 0.21.1",
+ "protocol",
+ "quinn",
+ "rcgen",
+ "rustls",
+ "rustls-native-certs",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+ "uuid",
+]
+
+[[package]]
 name = "moxcms"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

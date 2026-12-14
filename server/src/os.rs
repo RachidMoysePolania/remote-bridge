@@ -203,6 +203,7 @@ impl TrayController {
         }
     }
 
+    #[allow(dead_code)]
     pub fn set_main_hwnd(&self, hwnd: isize) {
         self.main_hwnd.store(hwnd, Ordering::Release);
     }

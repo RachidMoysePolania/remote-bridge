@@ -200,6 +200,50 @@ cargo test -p server --test e2e_test
 
 ---
 
+## Multi-Device Control & Peer-to-Peer Mesh
+
+Remote Bridge supports controlling and interconnecting multiple devices at the same time from the Server Dashboard (or Mobile Controller):
+- **Multi-Control Wall (2×2 / up to 6 screens)**: Click **Multi** in the sidebar (or **Abrir Multi-Control (4 Pantallas)**) to open 3–4+ live Remote Desktop sessions side by side in one interactive grid. Click any screen to focus keyboard & mouse input, adjust global quality (`Auto`/`Media`/`Rápida`), or pop any screen out into its own standalone window (`↗`).
+- **Direct Device-to-Device File Copy**: Inside any device's QUIC File Explorer, pick another connected device in the **Copiar directo a otro dispositivo** bar and click **Copiar → \<Destino\>** to stream files directly from Device A → Device B in 64 KB chunks with zero temp files on the Server.
+- **Device-to-Device Port Forwarding**: In the **Puentes entre Dispositivos (Multi-Device Mesh)** card, expose a TCP service on Device B (`host:port`) directly on a local port of Device A (`listen_port->host:port`).
+- **Device-to-Device SOCKS5 Proxy**: Route all traffic from Device A's local SOCKS5 port (`127.0.0.1:1080`) out through Device B's internet/LAN/VPN connection.
+
+### Multi-Platform Releases (Windows, macOS, Linux, Android & iOS)
+Push a `v*` tag (e.g. `git tag v0.4.0 && git push origin v0.4.0`) or run the **Multi-Platform Release** workflow manually (`.github/workflows/release.yml`) to build and publish **Server**, **Client**, **Relay**, **Android APK**, and **iOS XCFramework + SwiftUI package** with `SHA256SUMS.txt`.
+
+---
+
+## Mobile Apps (Android & iOS)
+
+Remote Bridge includes native **Android** (Kotlin + Jetpack Compose) and **iOS** (SwiftUI) apps powered by a shared Rust engine ([`mobile-core/`](mobile-core/)) that speaks the exact same QUIC, LAN Discovery, TOFU TLS pinning, and Global Relay protocol.
+
+Both mobile apps support **dual modes** simultaneously:
+- **Mobile Client Mode**: Joins a Remote Bridge Server as a device node—exposing the phone's shared folder, bidirectional clipboard sync, and live battery/RAM/storage telemetry.
+- **Mobile Controller Mode**: Authenticates with the Server's Auth Token to monitor connected PCs, send Power actions (Lock/Wake/Sleep), control live Remote Desktop (touch/drag/keyboard + adaptive quality), open an interactive Remote Terminal, and browse/download/upload files over direct QUIC.
+
+### Android (Native on Windows / Linux / macOS)
+1. Install Android Studio (SDK 35 + NDK) and `cargo-ndk`:
+   ```powershell
+   rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+   cargo install cargo-ndk
+   ```
+2. Build the Rust JNI libraries and open `mobile/android` in Android Studio:
+   ```powershell
+   cd mobile/android
+   .\build-rust.ps1
+   ```
+
+### iOS (Windows via WSL Ubuntu + `xtool`, or macOS Xcode)
+1. Inside WSL Ubuntu with Swift 6, `xtool`, and the Darwin iOS SDK installed:
+   ```bash
+   cd /mnt/c/Users/<you>/Documents/Projects/remote-bridge/mobile/ios
+   xtool dev build     # produces xtool/RemoteBridgeMobile.app
+   xtool dev run       # signs and deploys to a USB-connected iPhone
+   ```
+2. To enable live Rust QUIC + Global Relay inside the iOS app, drop `RemoteBridgeMobileFFI.xcframework` (built via GitHub Actions `Build Mobile Apps` workflow or `./mobile/ios/build-xcframework.sh` on macOS) into `mobile/ios/Frameworks/` and re-run `xtool dev build`.
+
+---
+
 ## Security Notes
 
 - Transport encryption uses **QUIC / TLS 1.3** (`quinn` + `rustls`) with per-installation runtime certificates (`server_cert.der` / `server_key.der`) and **client TOFU SHA-256 pinning** (`known_servers.txt`).

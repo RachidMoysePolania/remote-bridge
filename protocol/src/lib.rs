@@ -60,6 +60,107 @@ pub enum ControlMessage {
         info: ClientInfo,
         token: Option<String>,
     },
+    RegisterController {
+        protocol_version: u32,
+        device_name: String,
+        os: String,
+        token: String,
+    },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct RemoteClientSummary {
+    pub id: Uuid,
+    pub hostname: String,
+    pub os: String,
+    pub rtt_ms: u64,
+    pub telemetry: Option<SystemTelemetry>,
+    pub socks_active: bool,
+    pub clipboard_active: bool,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub enum PeerBridgeKind {
+    PortForward {
+        target_host: String,
+        target_port: u16,
+    },
+    Socks5Proxy,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct PeerBridgeSummary {
+    pub id: u64,
+    pub listen_client_id: Uuid,
+    pub listen_hostname: String,
+    pub listen_port: u16,
+    pub target_client_id: Uuid,
+    pub target_hostname: String,
+    pub kind: PeerBridgeKind,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub enum ControllerRequest {
+    ListClients,
+    Power {
+        target_id: Uuid,
+        cmd: PowerCommand,
+    },
+    FileList {
+        target_id: Uuid,
+        rel_path: String,
+    },
+    FileDownload {
+        target_id: Uuid,
+        rel_path: String,
+    },
+    FileUpload {
+        target_id: Uuid,
+        rel_dir: String,
+        filename: String,
+        size: u64,
+    },
+    Terminal {
+        target_id: Uuid,
+    },
+    RemoteDesktop {
+        target_id: Uuid,
+    },
+    ClipboardPush {
+        target_id: Uuid,
+        text: String,
+    },
+    CopyFileBetween {
+        source_client_id: Uuid,
+        source_rel_path: String,
+        dest_client_id: Uuid,
+        dest_rel_dir: String,
+    },
+    StartPeerPortForward {
+        listen_client_id: Uuid,
+        listen_port: u16,
+        target_client_id: Uuid,
+        target_host: String,
+        target_port: u16,
+    },
+    StartPeerSocksProxy {
+        listen_client_id: Uuid,
+        listen_port: u16,
+        exit_client_id: Uuid,
+    },
+    StopPeerBridge {
+        bridge_id: u64,
+    },
+    ListPeerBridges,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub enum ControllerResponse {
+    Clients(Vec<RemoteClientSummary>),
+    FileList(FileListResponse),
+    PeerBridges(Vec<PeerBridgeSummary>),
+    Ok(String),
+    Err(String),
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]

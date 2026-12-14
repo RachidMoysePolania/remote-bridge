@@ -2,8 +2,8 @@ use crate::{
     auth::AuthStore,
     net::handle_client_session,
     state::{
-        ActivityLevel, ActivityLog, ClientRegistry, PendingRegistry, ReverseTargetMap,
-        SettingsStore,
+        ActivityLevel, ActivityLog, ClientRegistry, PeerBridgeManager, PendingRegistry,
+        ReverseTargetMap, SettingsStore,
     },
     tls::ServerTlsIdentity,
 };
@@ -95,6 +95,7 @@ impl RelayManager {
         registry: ClientRegistry,
         pending_approvals: PendingRegistry,
         reverse_targets: ReverseTargetMap,
+        peer_bridges: PeerBridgeManager,
         auth_store: Arc<AuthStore>,
         settings_store: Arc<SettingsStore>,
         activity: ActivityLog,
@@ -140,6 +141,7 @@ impl RelayManager {
                     &registry,
                     &pending_approvals,
                     &reverse_targets,
+                    &peer_bridges,
                     &auth_store,
                     &settings_store,
                     &activity,
@@ -340,6 +342,7 @@ async fn run_relay_host_once(
     registry: &ClientRegistry,
     pending_approvals: &PendingRegistry,
     reverse_targets: &ReverseTargetMap,
+    peer_bridges: &PeerBridgeManager,
     auth_store: &Arc<AuthStore>,
     settings_store: &Arc<SettingsStore>,
     activity: &ActivityLog,
@@ -497,6 +500,7 @@ async fn run_relay_host_once(
         let reg = registry.clone();
         let pend = pending_approvals.clone();
         let rev = reverse_targets.clone();
+        let pb = peer_bridges.clone();
         let auth = auth_store.clone();
         let settings = settings_store.clone();
         let act = activity.clone();
@@ -505,7 +509,7 @@ async fn run_relay_host_once(
         tokio::spawn(async move {
             if let Ok(conn) = incoming.await {
                 let _ = handle_client_session(
-                    conn, reg, pend, rev, auth, settings, act, dirty, handle,
+                    conn, reg, pend, rev, pb, auth, settings, act, dirty, handle,
                 )
                 .await;
             }

@@ -3,6 +3,7 @@
 mod auth;
 mod dashboard;
 mod files;
+mod multirdp;
 mod net;
 mod os;
 mod rdp;
@@ -15,6 +16,7 @@ use anyhow::Result;
 use dashmap::DashMap;
 use gpui::{prelude::*, px, size, App, Bounds, TitlebarOptions, WindowBounds, WindowOptions};
 use quinn::Endpoint;
+#[cfg(target_os = "windows")]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
     net::SocketAddr,
@@ -34,6 +36,7 @@ fn main() -> Result<()> {
     let registry: state::ClientRegistry = Arc::new(DashMap::new());
     let pending_approvals: state::PendingRegistry = Arc::new(DashMap::new());
     let reverse_targets: state::ReverseTargetMap = Arc::new(DashMap::new());
+    let peer_bridges = state::PeerBridgeManager::new();
     let auth_store = Arc::new(auth::AuthStore::load_or_init());
     let settings_store = Arc::new(state::SettingsStore::load_or_default(data_dir));
     let ui_dirty = Arc::new(AtomicBool::new(true));
@@ -76,6 +79,7 @@ fn main() -> Result<()> {
             registry.clone(),
             pending_approvals.clone(),
             reverse_targets.clone(),
+            peer_bridges.clone(),
             auth_store.clone(),
             settings_store.clone(),
             activity.clone(),
@@ -86,6 +90,7 @@ fn main() -> Result<()> {
     let bg_registry = registry.clone();
     let bg_pending = pending_approvals.clone();
     let bg_rev = reverse_targets.clone();
+    let bg_pb = peer_bridges.clone();
     let bg_auth = auth_store.clone();
     let bg_settings = settings_store.clone();
     let bg_activity = activity.clone();
@@ -100,6 +105,7 @@ fn main() -> Result<()> {
                 let reg = bg_registry.clone();
                 let pend = bg_pending.clone();
                 let rev = bg_rev.clone();
+                let pb = bg_pb.clone();
                 let auth = bg_auth.clone();
                 let settings = bg_settings.clone();
                 let act = bg_activity.clone();
@@ -108,7 +114,7 @@ fn main() -> Result<()> {
                 tokio::spawn(async move {
                     if let Ok(conn) = incoming.await {
                         let _ = net::handle_client_session(
-                            conn, reg, pend, rev, auth, settings, act, dirty, handle,
+                            conn, reg, pend, rev, pb, auth, settings, act, dirty, handle,
                         )
                         .await;
                     }
@@ -159,6 +165,7 @@ fn main() -> Result<()> {
                         registry,
                         pending_approvals,
                         reverse_targets,
+                        peer_bridges,
                         auth_store,
                         settings_store,
                         activity,
