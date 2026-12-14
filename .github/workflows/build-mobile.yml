@@ -61,7 +61,7 @@ jobs:
 
   build-ios-xcframework:
     name: Build iOS XCFramework & Verify Swift Package
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
 
