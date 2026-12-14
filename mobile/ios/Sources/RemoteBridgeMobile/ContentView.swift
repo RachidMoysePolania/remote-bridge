@@ -14,57 +14,73 @@ struct ContentView: View {
     @State private var activeTab: AppTab = .connect
 
     var body: some View {
-        VStack(spacing: 0) {
-            if let msg = vm.bannerMessage {
-                HStack {
-                    Text(msg)
-                        .font(.caption)
-                        .lineLimit(2)
-                        .foregroundStyle(.white)
-                    Spacer()
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(Color(white: 0.16))
-            }
-
-            TabView(selection: $activeTab) {
-                ConnectTabView(vm: vm)
-                    .tabItem { Label("Connect", systemImage: "link") }
-                    .tag(AppTab.connect)
-
-                DevicesTabView(
-                    vm: vm,
-                    onOpenScreen: { id in
-                        vm.openRdp(targetId: id)
-                        activeTab = .screen
-                    },
-                    onOpenTerminal: { id in
-                        vm.openTerminal(targetId: id)
-                        activeTab = .terminal
-                    },
-                    onOpenFiles: { id in
-                        vm.selectClient(id)
-                        vm.loadRemoteFiles(relPath: "")
-                        activeTab = .files
+        ZStack {
+            VStack(spacing: 0) {
+                if let msg = vm.bannerMessage {
+                    HStack {
+                        Text(msg)
+                            .font(.caption)
+                            .lineLimit(2)
+                            .foregroundStyle(.white)
+                        Spacer()
                     }
-                )
-                .tabItem { Label("Devices", systemImage: "desktopcomputer") }
-                .tag(AppTab.devices)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Color(white: 0.16))
+                }
 
-                RemoteDesktopTabView(vm: vm)
-                    .tabItem { Label("Screen", systemImage: "display") }
-                    .tag(AppTab.screen)
+                TabView(selection: $activeTab) {
+                    ConnectTabView(vm: vm)
+                        .tabItem { Label("Connect", systemImage: "link") }
+                        .tag(AppTab.connect)
 
-                TerminalTabView(vm: vm)
-                    .tabItem { Label("Terminal", systemImage: "terminal") }
-                    .tag(AppTab.terminal)
+                    DevicesTabView(
+                        vm: vm,
+                        onOpenScreen: { id in
+                            vm.openRdp(targetId: id)
+                            activeTab = .screen
+                        },
+                        onOpenTerminal: { id in
+                            vm.openTerminal(targetId: id)
+                            activeTab = .terminal
+                        },
+                        onOpenFiles: { id in
+                            vm.selectClient(id)
+                            vm.loadRemoteFiles(relPath: "")
+                            activeTab = .files
+                        }
+                    )
+                    .tabItem { Label("Devices", systemImage: "desktopcomputer") }
+                    .tag(AppTab.devices)
 
-                FilesTabView(vm: vm)
-                    .tabItem { Label("Files", systemImage: "folder") }
-                    .tag(AppTab.files)
+                    RemoteDesktopTabView(vm: vm)
+                        .tabItem { Label("Screen", systemImage: "display") }
+                        .tag(AppTab.screen)
+
+                    TerminalTabView(vm: vm)
+                        .tabItem { Label("Terminal", systemImage: "terminal") }
+                        .tag(AppTab.terminal)
+
+                    FilesTabView(vm: vm)
+                        .tabItem { Label("Files", systemImage: "folder") }
+                        .tag(AppTab.files)
+                }
+                .tint(Color(red: 0.22, green: 0.74, blue: 0.97))
             }
-            .tint(Color(red: 0.22, green: 0.74, blue: 0.97))
+
+            if let cursor = vm.remoteCursorNorm {
+                GeometryReader { geo in
+                    Circle()
+                        .fill(Color.cyan.opacity(0.65))
+                        .overlay(Circle().stroke(Color.white, lineWidth: 2))
+                        .frame(width: 22, height: 22)
+                        .position(
+                            x: cursor.x * geo.size.width,
+                            y: cursor.y * geo.size.height
+                        )
+                }
+                .allowsHitTesting(false)
+            }
         }
     }
 }
@@ -126,6 +142,33 @@ private struct ConnectTabView: View {
                         .buttonStyle(.bordered)
                         .disabled(!vm.status.client_connected && !vm.status.controller_connected)
                     }
+                }
+
+                Section("Remote Screen (Server → This iPhone)") {
+                    if vm.status.screen_sharing_requested {
+                        Label("Server PC is requesting your iPhone screen", systemImage: "display")
+                            .font(.caption)
+                            .foregroundStyle(.cyan)
+                    }
+                    if vm.isScreenSharing {
+                        Button("Stop Screen Share", role: .destructive) {
+                            vm.stopScreenShare()
+                        }
+                        .buttonStyle(.bordered)
+                    } else {
+                        Button("Start Screen Share (ReplayKit)") {
+                            vm.startScreenShare()
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                    if let hint = vm.remoteInputHint {
+                        Text(hint)
+                            .font(.caption2)
+                            .foregroundStyle(.green)
+                    }
+                    Text("Streams live iPhone video to your Windows Server plus remote pointer overlay & clipboard text injection. Note: Apple's iOS sandbox restricts third-party apps from injecting OS-wide touches into other apps.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                 }
 
                 Section("Status") {

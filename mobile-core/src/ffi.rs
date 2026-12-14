@@ -485,3 +485,32 @@ pub extern "C" fn rb_rdp_close(engine: *mut RbEngine) {
         eng.0.close_rdp();
     }
 }
+
+#[no_mangle]
+pub extern "C" fn rb_push_screen_frame(
+    engine: *mut RbEngine,
+    width: u32,
+    height: u32,
+    jpeg_ptr: *const u8,
+    jpeg_len: usize,
+) {
+    if jpeg_ptr.is_null() || jpeg_len == 0 {
+        return;
+    }
+    if let Some(eng) = unsafe { engine.as_ref() } {
+        let bytes = unsafe { std::slice::from_raw_parts(jpeg_ptr, jpeg_len) }.to_vec();
+        eng.0.push_screen_frame(width, height, bytes);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn rb_poll_incoming_rdp_inputs_json(engine: *mut RbEngine) -> *mut c_char {
+    let Some(eng) = (unsafe { engine.as_ref() }) else {
+        return ptr::null_mut();
+    };
+    let events = eng.0.poll_incoming_rdp_inputs();
+    if events.is_empty() {
+        return ptr::null_mut();
+    }
+    ok_json(&events)
+}

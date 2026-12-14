@@ -41,6 +41,9 @@ final class BridgeViewModel: ObservableObject {
     @Published var bannerMessage: String? = nil
     @Published var isBusy: Bool = false
     @Published var rustCoreLinked: Bool = false
+    @Published var isScreenSharing: Bool = false
+    @Published var remoteCursorNorm: CGPoint? = nil
+    @Published var remoteInputHint: String? = nil
 
     // Controller state
     @Published var clients: [RemoteClient] = []
@@ -61,8 +64,10 @@ final class BridgeViewModel: ObservableObject {
     let sharedDirURL: URL
     private let downloadsDirURL: URL
     private let engineBox: EngineBox
+    private let screenStreamer = IOSScreenStreamer()
     private var pollTask: Task<Void, Never>? = nil
     private var rdpTask: Task<Void, Never>? = nil
+    private var remoteInputTask: Task<Void, Never>? = nil
     private var lastLocalClipboard: String = ""
 
     init() {
@@ -108,6 +113,8 @@ final class BridgeViewModel: ObservableObject {
     deinit {
         pollTask?.cancel()
         rdpTask?.cancel()
+        remoteInputTask?.cancel()
+        screenStreamer.stop()
     }
 
     private func startPolling() {
@@ -175,7 +182,83 @@ final class BridgeViewModel: ObservableObject {
                 }
             }
         }
+
+        remoteInputTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { break }
+                if self.status.client_connected, let ptr = box.ptr {
+                    if let raw = Self.takeCString(rb_poll_incoming_rdp_inputs_json(ptr)),
+                       let env = try? JSONDecoder().decode(FfiEnvelope<[IncomingRdpInput]>.self, from: Data(raw.utf8)),
+                       let events = env.data,
+                       !events.isEmpty {
+                        for ev in events {
+                            self.handleIncomingRemoteInput(ev)
+                        }
+                    }
+                    try? await Task.sleep(nanoseconds: 35_000_000)
+                } else {
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                }
+            }
+        }
         #endif
+    }
+
+    private func handleIncomingRemoteInput(_ ev: IncomingRdpInput) {
+        switch ev.kind {
+        case "MouseMove":
+            if let x = ev.x_norm, let y = ev.y_norm {
+                remoteCursorNorm = CGPoint(x: CGFloat(x), y: CGFloat(y))
+            }
+        case "MouseDown":
+            if let cur = remoteCursorNorm {
+                remoteInputHint = String(format: "Server click at (%.0f%%, %.0f%%)", cur.x * 100, cur.y * 100)
+            }
+        case "PasteText":
+            if let text = ev.text, !text.isEmpty {
+                writeSystemClipboard(text)
+                remoteInputHint = "Copied text from Server to iPhone clipboard"
+            }
+        case "KeyChar":
+            if let ch = ev.ch, !ch.isEmpty {
+                let existing = readSystemClipboard() ?? ""
+                writeSystemClipboard(existing + ch)
+                remoteInputHint = "Server typed: \(ch) (copied to clipboard)"
+            }
+        default:
+            break
+        }
+    }
+
+    func startScreenShare() {
+        let box = self.engineBox
+        screenStreamer.start(
+            onFrame: { width, height, jpeg in
+                #if canImport(RemoteBridgeMobileFFI)
+                guard let ptr = box.ptr, !jpeg.isEmpty else { return }
+                jpeg.withUnsafeBytes { rawBuf in
+                    if let base = rawBuf.bindMemory(to: UInt8.self).baseAddress {
+                        rb_push_screen_frame(ptr, width, height, base, jpeg.count)
+                    }
+                }
+                #else
+                _ = (box, width, height, jpeg)
+                #endif
+            },
+            onResult: { [weak self] active, msg in
+                Task { @MainActor [weak self] in
+                    self?.isScreenSharing = active
+                    self?.bannerMessage = msg
+                }
+            }
+        )
+    }
+
+    func stopScreenShare() {
+        screenStreamer.stop()
+        isScreenSharing = false
+        remoteCursorNorm = nil
+        bannerMessage = "iPhone screen sharing stopped"
     }
 
     #if canImport(RemoteBridgeMobileFFI)

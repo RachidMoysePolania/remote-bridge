@@ -1,8 +1,9 @@
-use mobile_core::engine::MobileBridgeEngine;
+use mobile_core::engine::{MobileBridgeEngine, MobileRemoteInput};
 use protocol::{
     ClipboardMessage, ControlMessage, ControllerRequest, ControllerResponse, FileDownloadMeta,
-    FileEntry, FileListResponse, FileUploadAck, PowerCommand, RemoteClientSummary, StreamRequest,
-    SystemTelemetry, TerminalInput, TerminalOutput, VideoFrame, PROTOCOL_VERSION,
+    FileEntry, FileListResponse, FileUploadAck, InputEvent, MouseBtn, PowerCommand,
+    RemoteClientSummary, StreamRequest, SystemTelemetry, TerminalInput, TerminalOutput, VideoFrame,
+    PROTOCOL_VERSION,
 };
 use quinn::{Endpoint, ServerConfig};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -138,6 +139,44 @@ fn mobile_client_and_controller_e2e_roundtrip() {
                         let cb = bincode::serialize(&ClipboardMessage::Text("from-pc".into())).unwrap();
                         s.write_all(&(cb.len() as u32).to_be_bytes()).await.unwrap();
                         s.write_all(&cb).await.unwrap();
+                        let _ = s.finish();
+                        let _ = s.stopped().await;
+                    }
+
+                    // 5) Server opens Remote Desktop to the phone & sends mouse + text input
+                    {
+                        let (mut s, mut r) = conn.open_bi().await.unwrap();
+                        let req = bincode::serialize(&StreamRequest::RemoteDesktop).unwrap();
+                        s.write_all(&(req.len() as u32).to_be_bytes()).await.unwrap();
+                        s.write_all(&req).await.unwrap();
+
+                        // Read the phone's pushed screen frame
+                        let mut fl = [0u8; 4];
+                        r.read_exact(&mut fl).await.unwrap();
+                        let mut fb = vec![0u8; u32::from_be_bytes(fl) as usize];
+                        r.read_exact(&mut fb).await.unwrap();
+                        let vf: VideoFrame = bincode::deserialize(&fb).unwrap();
+                        assert_eq!(vf.width, 540);
+                        assert_eq!(vf.height, 960);
+                        assert_eq!(vf.jpeg_data, vec![0xFF, 0xD8, 0xAA, 0xBB, 0xFF, 0xD9]);
+
+                        // Send remote click + text input from Server -> Phone
+                        for ev in [
+                            InputEvent::MouseMove {
+                                x_norm: 0.4,
+                                y_norm: 0.7,
+                            },
+                            InputEvent::MouseDown {
+                                button: MouseBtn::Left,
+                            },
+                            InputEvent::PasteText {
+                                text: "hola-mobile".into(),
+                            },
+                        ] {
+                            let enc = bincode::serialize(&ev).unwrap();
+                            s.write_all(&(enc.len() as u32).to_be_bytes()).await.unwrap();
+                            s.write_all(&enc).await.unwrap();
+                        }
                         let _ = s.finish();
                         let _ = s.stopped().await;
                     }
@@ -282,6 +321,9 @@ fn mobile_client_and_controller_e2e_roundtrip() {
         charging: Some(true),
     });
 
+    // Pre-seed a phone screen capture frame so Server -> Phone Remote Desktop receives it immediately
+    engine.push_screen_frame(540, 960, vec![0xFF, 0xD8, 0xAA, 0xBB, 0xFF, 0xD9]);
+
     engine
         .connect(
             &addr.to_string(),
@@ -363,6 +405,26 @@ fn mobile_client_and_controller_e2e_roundtrip() {
         std::thread::sleep(Duration::from_millis(25));
     }
     assert_eq!(got_cb.as_deref(), Some("from-pc"));
+
+    // Verify Server -> Phone remote input events arrived cleanly
+    let mut received_inputs: Vec<MobileRemoteInput> = Vec::new();
+    for _ in 0..40 {
+        received_inputs.extend(engine.poll_incoming_rdp_inputs());
+        if received_inputs.len() >= 3 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        received_inputs.iter().any(|e| matches!(e, MobileRemoteInput::MouseDown { button: 0 })),
+        "expected MouseDown event, got {:?}",
+        received_inputs
+    );
+    assert!(
+        received_inputs.iter().any(|e| matches!(e, MobileRemoteInput::PasteText { text } if text == "hola-mobile")),
+        "expected PasteText event, got {:?}",
+        received_inputs
+    );
 
     let (client_ok, ctrl_ok) = rt.block_on(server_task).unwrap();
     assert!(client_ok && ctrl_ok);

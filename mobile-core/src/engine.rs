@@ -4,20 +4,25 @@ use image::{codecs::jpeg::JpegEncoder, RgbImage};
 use protocol::{
     ClientInfo, ClientStreamRequest, ClipboardMessage, ControlMessage, ControllerRequest,
     ControllerResponse, FileDownloadMeta, FileEntry, FileListResponse, FileUploadAck, InputEvent,
-    MouseBtn, PeerBridgeSummary, PowerCommand, RdpQuality, RemoteClientSummary, SpecialKey,
-    StreamRequest, SystemTelemetry, TerminalInput, TerminalOutput, VideoFrame, PROTOCOL_VERSION,
+    MouseBtn, PeerBridgeSummary, PowerCommand, RdpQuality, RemoteClientSummary, RemoteShortcut,
+    SpecialKey, StreamRequest, SystemTelemetry, TerminalInput, TerminalOutput, VideoFrame,
+    PROTOCOL_VERSION,
 };
 use quinn::{Connection, RecvStream, SendStream};
 use serde::Serialize;
 use std::{
+    collections::VecDeque,
     fs,
     path::{Component, Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, UNIX_EPOCH},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    sync::{mpsc, watch},
+    sync::{mpsc, watch, Notify},
 };
 use uuid::Uuid;
 
@@ -34,6 +39,77 @@ pub struct MobileStatus {
     pub last_error: Option<String>,
     pub terminal_active: bool,
     pub rdp_active: bool,
+    pub screen_sharing_requested: bool,
+}
+
+/// Incoming remote control input sent from the Server PC to this mobile device
+#[derive(Clone, Serialize, Debug)]
+#[serde(tag = "kind")]
+pub enum MobileRemoteInput {
+    MouseMove { x_norm: f32, y_norm: f32 },
+    MouseDown { button: u8 },
+    MouseUp { button: u8 },
+    MouseScroll { dx: f32, dy: f32 },
+    KeyChar { ch: String },
+    SpecialKey { key: String },
+    PasteText { text: String },
+    Shortcut { name: String },
+    Power { action: String },
+}
+
+#[derive(Clone)]
+struct MobileScreenBridge {
+    active_viewers: Arc<AtomicUsize>,
+    latest_frame: Arc<Mutex<Option<(u32, u32, Vec<u8>)>>>,
+    frame_notify: Arc<Notify>,
+    incoming_inputs: Arc<Mutex<VecDeque<MobileRemoteInput>>>,
+    status: Arc<Mutex<MobileStatus>>,
+}
+
+impl MobileScreenBridge {
+    fn new(status: Arc<Mutex<MobileStatus>>) -> Self {
+        Self {
+            active_viewers: Arc::new(AtomicUsize::new(0)),
+            latest_frame: Arc::new(Mutex::new(None)),
+            frame_notify: Arc::new(Notify::new()),
+            incoming_inputs: Arc::new(Mutex::new(VecDeque::with_capacity(64))),
+            status,
+        }
+    }
+
+    fn push_input(&self, ev: MobileRemoteInput) {
+        if let Ok(mut q) = self.incoming_inputs.lock() {
+            if q.len() >= 512 {
+                q.pop_front();
+            }
+            q.push_back(ev);
+        }
+    }
+}
+
+struct ScreenViewerGuard {
+    bridge: MobileScreenBridge,
+}
+
+impl ScreenViewerGuard {
+    fn enter(bridge: MobileScreenBridge) -> Self {
+        bridge.active_viewers.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut st) = bridge.status.lock() {
+            st.screen_sharing_requested = true;
+        }
+        Self { bridge }
+    }
+}
+
+impl Drop for ScreenViewerGuard {
+    fn drop(&mut self) {
+        let prev = self.bridge.active_viewers.fetch_sub(1, Ordering::AcqRel);
+        if prev <= 1 {
+            if let Ok(mut st) = self.bridge.status.lock() {
+                st.screen_sharing_requested = false;
+            }
+        }
+    }
 }
 
 struct ActiveTerminal {
@@ -60,6 +136,7 @@ pub struct MobileBridgeEngine {
     telemetry: Arc<Mutex<SystemTelemetry>>,
     incoming_clipboard: Arc<Mutex<Option<String>>>,
     outgoing_clipboard_tx: Arc<Mutex<Option<mpsc::Sender<String>>>>,
+    screen_bridge: MobileScreenBridge,
     client_stop_tx: Mutex<Option<watch::Sender<bool>>>,
     controller_link: Mutex<Option<QuicLink>>,
     terminal: Mutex<Option<ActiveTerminal>>,
@@ -87,6 +164,9 @@ impl MobileBridgeEngine {
             .enable_all()
             .build()?;
 
+        let status = Arc::new(Mutex::new(MobileStatus::default()));
+        let screen_bridge = MobileScreenBridge::new(status.clone());
+
         Ok(Self {
             rt,
             data_dir,
@@ -94,11 +174,12 @@ impl MobileBridgeEngine {
             device_name,
             os_name,
             client_id,
-            status: Arc::new(Mutex::new(MobileStatus::default())),
+            status,
             last_seen_fp: Arc::new(Mutex::new(None)),
             telemetry: Arc::new(Mutex::new(SystemTelemetry::default())),
             incoming_clipboard: Arc::new(Mutex::new(None)),
             outgoing_clipboard_tx: Arc::new(Mutex::new(None)),
+            screen_bridge,
             client_stop_tx: Mutex::new(None),
             controller_link: Mutex::new(None),
             terminal: Mutex::new(None),
@@ -224,6 +305,7 @@ impl MobileBridgeEngine {
             let telemetry = self.telemetry.clone();
             let incoming_clip = self.incoming_clipboard.clone();
             let outgoing_clip_slot = self.outgoing_clipboard_tx.clone();
+            let screen_bridge = self.screen_bridge.clone();
             let status_ref = self.status.clone();
 
             self.rt.spawn(async move {
@@ -240,10 +322,11 @@ impl MobileBridgeEngine {
                     let tel = telemetry.clone();
                     let in_clip = incoming_clip.clone();
                     let out_clip = outgoing_clip_slot.clone();
+                    let sb = screen_bridge.clone();
                     let c_stream = conn.clone();
                     tokio::spawn(async move {
                         let _ = handle_mobile_client_stream(
-                            c_stream, s, r, dir, tel, in_clip, out_clip,
+                            c_stream, s, r, dir, tel, in_clip, out_clip, sb,
                         )
                         .await;
                     });
@@ -251,6 +334,7 @@ impl MobileBridgeEngine {
                 drop(link);
                 if let Ok(mut st) = status_ref.lock() {
                     st.client_connected = false;
+                    st.screen_sharing_requested = false;
                 }
             });
             summary_parts.push(format!("Client node connected ({})", resolved));
@@ -301,6 +385,26 @@ impl MobileBridgeEngine {
 
     pub fn poll_incoming_clipboard(&self) -> Option<String> {
         self.incoming_clipboard.lock().ok().and_then(|mut g| g.take())
+    }
+
+    /// Push a captured JPEG frame of this phone's screen to stream to any connected Server Remote Desktop viewer.
+    pub fn push_screen_frame(&self, width: u32, height: u32, jpeg_data: Vec<u8>) {
+        if width == 0 || height == 0 || jpeg_data.is_empty() {
+            return;
+        }
+        if let Ok(mut g) = self.screen_bridge.latest_frame.lock() {
+            *g = Some((width, height, jpeg_data));
+        }
+        self.screen_bridge.frame_notify.notify_waiters();
+    }
+
+    /// Drain pending remote touch/mouse/keyboard/power input events sent from the Server PC to this phone.
+    pub fn poll_incoming_rdp_inputs(&self) -> Vec<MobileRemoteInput> {
+        self.screen_bridge
+            .incoming_inputs
+            .lock()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default()
     }
 
     fn controller_conn(&self) -> Result<Connection> {
@@ -969,6 +1073,7 @@ async fn handle_mobile_client_stream(
     telemetry: Arc<Mutex<SystemTelemetry>>,
     incoming_clip: Arc<Mutex<Option<String>>>,
     outgoing_clip_slot: Arc<Mutex<Option<mpsc::Sender<String>>>>,
+    screen_bridge: MobileScreenBridge,
 ) -> Result<()> {
     let mut lb = [0u8; 4];
     recv.read_exact(&mut lb).await?;
@@ -981,6 +1086,135 @@ async fn handle_mobile_client_stream(
     let req: StreamRequest = bincode::deserialize(&hb)?;
 
     match req {
+        StreamRequest::RemoteDesktop => {
+            let _viewer_guard = ScreenViewerGuard::enter(screen_bridge.clone());
+            let (stop_tx, stop_rx) = watch::channel(false);
+
+            // Receive remote mouse/touch/keyboard events from Server PC
+            let rx_bridge = screen_bridge.clone();
+            let mut rx_stop = stop_rx.clone();
+            let rx_stop_tx = stop_tx.clone();
+            let rx_task = tokio::spawn(async move {
+                loop {
+                    let mut lb = [0u8; 4];
+                    let r = tokio::select! {
+                        res = recv.read_exact(&mut lb) => res,
+                        _ = rx_stop.changed() => break,
+                    };
+                    if r.is_err() {
+                        break;
+                    }
+                    let len = u32::from_be_bytes(lb) as usize;
+                    if len == 0 || len > 1024 * 1024 {
+                        break;
+                    }
+                    let mut buf = vec![0u8; len];
+                    if recv.read_exact(&mut buf).await.is_err() {
+                        break;
+                    }
+                    if let Ok(ev) = bincode::deserialize::<InputEvent>(&buf) {
+                        if let Some(mapped) = map_input_event_to_mobile(ev) {
+                            rx_bridge.push_input(mapped);
+                        }
+                    }
+                }
+                let _ = rx_stop_tx.send(true);
+            });
+
+            // Stream captured phone screen JPEG frames to Server PC
+            let tx_bridge = screen_bridge.clone();
+            let mut tx_stop = stop_rx;
+            let tx_stop_tx = stop_tx;
+            let tx_task = tokio::spawn(async move {
+                let placeholder = build_waiting_placeholder_jpeg();
+                let mut sent_real_frame = false;
+
+                // Send immediately if a frame is already cached
+                if let Some((w, h, jpeg)) = tx_bridge.latest_frame.lock().ok().and_then(|g| g.clone()) {
+                    sent_real_frame = true;
+                    let vf = VideoFrame {
+                        width: w,
+                        height: h,
+                        monitor_index: 0,
+                        monitor_count: 1,
+                        jpeg_data: jpeg,
+                        tiles: vec![],
+                    };
+                    if let Ok(enc) = bincode::serialize(&vf) {
+                        if send.write_all(&(enc.len() as u32).to_be_bytes()).await.is_err()
+                            || send.write_all(&enc).await.is_err()
+                        {
+                            let _ = tx_stop_tx.send(true);
+                            return;
+                        }
+                    }
+                }
+
+                loop {
+                    let notified = tx_bridge.frame_notify.notified();
+                    let wait_ms = if sent_real_frame { 2000 } else { 400 };
+                    let got_frame = tokio::select! {
+                        _ = notified => true,
+                        _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => false,
+                        _ = tx_stop.changed() => break,
+                        _ = send.stopped() => break,
+                    };
+
+                    let next_vf = if let Some((w, h, jpeg)) = tx_bridge
+                        .latest_frame
+                        .lock()
+                        .ok()
+                        .and_then(|mut g| if got_frame { g.take() } else { g.clone() })
+                    {
+                        sent_real_frame = true;
+                        Some(VideoFrame {
+                            width: w,
+                            height: h,
+                            monitor_index: 0,
+                            monitor_count: 1,
+                            jpeg_data: jpeg,
+                            tiles: vec![],
+                        })
+                    } else if !sent_real_frame {
+                        placeholder.as_ref().map(|(w, h, jpeg)| VideoFrame {
+                            width: *w,
+                            height: *h,
+                            monitor_index: 0,
+                            monitor_count: 1,
+                            jpeg_data: jpeg.clone(),
+                            tiles: vec![],
+                        })
+                    } else {
+                        None
+                    };
+
+                    if let Some(vf) = next_vf {
+                        if let Ok(enc) = bincode::serialize(&vf) {
+                            if send.write_all(&(enc.len() as u32).to_be_bytes()).await.is_err()
+                                || send.write_all(&enc).await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = send.finish();
+                let _ = tx_stop_tx.send(true);
+            });
+
+            let _ = tokio::join!(rx_task, tx_task);
+        }
+        StreamRequest::PowerAction(cmd) => {
+            let action = match cmd {
+                PowerCommand::LockScreen => "lock",
+                PowerCommand::WakeDisplay => "wake",
+                PowerCommand::Sleep => "sleep",
+            };
+            screen_bridge.push_input(MobileRemoteInput::Power {
+                action: action.to_string(),
+            });
+            let _ = send.finish();
+        }
         StreamRequest::Telemetry => {
             let mut interval = tokio::time::interval(Duration::from_secs(3));
             loop {
@@ -1273,4 +1507,120 @@ async fn handle_mobile_upload(
     send.write_all(&enc).await?;
     let _ = send.finish();
     Ok(())
+}
+
+fn map_input_event_to_mobile(ev: InputEvent) -> Option<MobileRemoteInput> {
+    match ev {
+        InputEvent::MouseMove { x_norm, y_norm } => Some(MobileRemoteInput::MouseMove {
+            x_norm: x_norm.clamp(0.0, 1.0),
+            y_norm: y_norm.clamp(0.0, 1.0),
+        }),
+        InputEvent::MouseDown { button } => Some(MobileRemoteInput::MouseDown {
+            button: match button {
+                MouseBtn::Left => 0,
+                MouseBtn::Right => 1,
+                MouseBtn::Middle => 2,
+            },
+        }),
+        InputEvent::MouseUp { button } => Some(MobileRemoteInput::MouseUp {
+            button: match button {
+                MouseBtn::Left => 0,
+                MouseBtn::Right => 1,
+                MouseBtn::Middle => 2,
+            },
+        }),
+        InputEvent::MouseScroll { delta_x, delta_y } => Some(MobileRemoteInput::MouseScroll {
+            dx: delta_x,
+            dy: delta_y,
+        }),
+        InputEvent::KeyPress { key_char } => Some(MobileRemoteInput::KeyChar {
+            ch: key_char.to_string(),
+        }),
+        InputEvent::SpecialKeyPress { key } => {
+            let name = match key {
+                SpecialKey::Return => "enter",
+                SpecialKey::Backspace => "backspace",
+                SpecialKey::Tab => "tab",
+                SpecialKey::Escape => "escape",
+                SpecialKey::Delete => "delete",
+                SpecialKey::Space => "space",
+                SpecialKey::Up => "up",
+                SpecialKey::Down => "down",
+                SpecialKey::Left => "left",
+                SpecialKey::Right => "right",
+                SpecialKey::Home => "home",
+                SpecialKey::End => "end",
+                SpecialKey::PageUp => "pageup",
+                SpecialKey::PageDown => "pagedown",
+            };
+            Some(MobileRemoteInput::SpecialKey {
+                key: name.to_string(),
+            })
+        }
+        InputEvent::PasteText { text } => Some(MobileRemoteInput::PasteText { text }),
+        InputEvent::Shortcut(sc) => {
+            let name = match sc {
+                RemoteShortcut::Copy => "copy",
+                RemoteShortcut::Paste => "paste",
+                RemoteShortcut::Cut => "cut",
+                RemoteShortcut::SelectAll => "select_all",
+                RemoteShortcut::Undo => "undo",
+                RemoteShortcut::SwitchApp => "recents",
+                RemoteShortcut::SpotlightOrStart => "home",
+                RemoteShortcut::CloseWindow => "back",
+            };
+            Some(MobileRemoteInput::Shortcut {
+                name: name.to_string(),
+            })
+        }
+        InputEvent::KeyCombo {
+            ctrl,
+            alt,
+            meta,
+            key_char,
+            ..
+        } => {
+            let low = key_char.to_ascii_lowercase();
+            if (ctrl || meta) && low == 'c' {
+                Some(MobileRemoteInput::Shortcut {
+                    name: "copy".to_string(),
+                })
+            } else if (ctrl || meta) && low == 'v' {
+                Some(MobileRemoteInput::Shortcut {
+                    name: "paste".to_string(),
+                })
+            } else if (ctrl || meta) && low == 'a' {
+                Some(MobileRemoteInput::Shortcut {
+                    name: "select_all".to_string(),
+                })
+            } else if alt && low == 'h' {
+                Some(MobileRemoteInput::Shortcut {
+                    name: "home".to_string(),
+                })
+            } else {
+                None
+            }
+        }
+        InputEvent::SwitchMonitor(_) | InputEvent::SetQuality(_) => None,
+    }
+}
+
+fn build_waiting_placeholder_jpeg() -> Option<(u32, u32, Vec<u8>)> {
+    let (w, h) = (360u32, 640u32);
+    let mut img = RgbImage::from_pixel(w, h, image::Rgb([12, 14, 20]));
+    // Subtle cyan/green bridge accent bar in center so the server RDP viewer shows an active portrait stream
+    for y in 312..328 {
+        for x in 60..(w - 60) {
+            let t = (x - 60) as f32 / (w - 120) as f32;
+            let r = (56.0 * (1.0 - t) + 34.0 * t) as u8;
+            let g = (189.0 * (1.0 - t) + 197.0 * t) as u8;
+            let b = (248.0 * (1.0 - t) + 94.0 * t) as u8;
+            img.put_pixel(x, y, image::Rgb([r, g, b]));
+        }
+    }
+    let mut out = Vec::with_capacity(8192);
+    let mut enc = JpegEncoder::new_with_quality(&mut out, 70);
+    enc.encode(img.as_raw(), w, h, image::ExtendedColorType::Rgb8)
+        .ok()?;
+    Some((w, h, out))
 }

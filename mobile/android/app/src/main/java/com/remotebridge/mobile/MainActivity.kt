@@ -1,6 +1,11 @@
 package com.remotebridge.mobile
 
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
+import android.media.projection.MediaProjectionManager
 import android.os.Bundle
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -27,6 +32,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -172,6 +178,18 @@ fun RemoteBridgeMobileRoot(vm: BridgeViewModel = viewModel()) {
 
 @Composable
 private fun ConnectScreen(vm: BridgeViewModel) {
+    val context = LocalContext.current
+    val projectionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val data = result.data
+        if (result.resultCode == Activity.RESULT_OK && data != null) {
+            vm.startScreenShare(result.resultCode, data)
+        } else {
+            vm.bannerMessage = "Screen share permission was cancelled"
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -281,6 +299,63 @@ private fun ConnectScreen(vm: BridgeViewModel) {
                 Column(modifier = Modifier.padding(12.dp)) {
                     Text("Verified Server Fingerprint", fontWeight = FontWeight.Medium, fontSize = 12.sp)
                     Text(fp, fontFamily = FontFamily.Monospace, fontSize = 11.sp, color = Color(0xFF38BDF8))
+                }
+            }
+        }
+
+        // Server -> Phone Remote Desktop & Touch Control setup card
+        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Remote Control (Server → This Phone)", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                    if (vm.status.screenSharingRequested) {
+                        Text("SERVER VIEWING", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = Color(0xFF38BDF8))
+                    }
+                }
+                Text(
+                    "Enable Screen Share to stream your Android display to your Windows Server, and enable Accessibility to allow mouse clicks, swipes, Back/Home, and typing from the Server.",
+                    fontSize = 11.sp,
+                    color = Color(0xFFA1A1AA),
+                )
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    if (vm.isScreenSharing) {
+                        OutlinedButton(
+                            onClick = { vm.stopScreenShare() },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("Stop Screen Share", fontSize = 12.sp, color = Color(0xFFEF4444))
+                        }
+                    } else {
+                        Button(
+                            onClick = {
+                                val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                                projectionLauncher.launch(mpm.createScreenCaptureIntent())
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("Start Screen Share", fontSize = 12.sp)
+                        }
+                    }
+
+                    FilledTonalButton(
+                        onClick = {
+                            context.startActivity(
+                                Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            )
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text(
+                            if (vm.isAccessibilityEnabled) "Touch Control: ON" else "Enable Touch Control",
+                            fontSize = 12.sp,
+                            color = if (vm.isAccessibilityEnabled) Color(0xFF22C55E) else Color(0xFFFBBF24),
+                        )
+                    }
                 }
             }
         }

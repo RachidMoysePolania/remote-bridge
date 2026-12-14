@@ -49,6 +49,8 @@ void rb_update_telemetry(
 );
 void rb_push_local_clipboard(RbEngine *engine, const char *text);
 char *rb_poll_incoming_clipboard(RbEngine *engine);
+void rb_push_screen_frame(RbEngine *engine, uint32_t width, uint32_t height, const uint8_t *jpeg_ptr, size_t jpeg_len);
+char *rb_poll_incoming_rdp_inputs_json(RbEngine *engine);
 
 // Mobile Controller Mode: Devices, Power & Clipboard
 char *rb_list_clients_json(RbEngine *engine);

@@ -3,7 +3,10 @@
 Native Android app backed by the shared Rust `mobile-core` crate via JNI (`libmobile_core.so`).
 
 ## Modes Supported
-- **Mobile Client Mode**: Registers the phone with a Remote Bridge Server (Direct IP:PORT, LAN `auto`, or Global Relay URL `https://...`), sharing `Documents/RemoteBridgeShared`, bidirectional clipboard, and live battery/RAM/storage telemetry.
+- **Mobile Client Mode (Server → Android Remote Control)**: Registers the phone with your Windows/macOS/Linux Remote Bridge Server (Direct IP:PORT, LAN `auto`, or Global Relay URL `https://...`), sharing:
+  - **Live Screen Capture (`MediaProjection` foreground service)**: Tap **Start Screen Share** in the Connect tab so your Server PC can view your phone screen in Remote Desktop (including inside the 4-screen Multi-Control wall).
+  - **Full Remote Touch & Keyboard Control (`AccessibilityService`)**: Tap **Enable Touch Control** in the Connect tab to enable *Remote Bridge Touch Control* in Android Accessibility Settings — lets you left-click (tap), drag (swipe), scroll, right-click (Back), middle-click/Home (Home), Alt+Tab (Recents), Lock, and type text directly from your Windows Server!
+  - `Documents/RemoteBridgeShared` files, bidirectional clipboard, peer port forwarding/SOCKS5, and live battery/RAM/storage telemetry.
 - **Mobile Controller Mode**: Authenticate with the Server's Auth Token to monitor connected PCs, run Power commands (Lock/Wake/Sleep), stream live Remote Desktop with touch + keyboard input, open an interactive Remote Terminal, and browse/download/upload remote files over direct QUIC.
 
 ## Building on Windows (Native)

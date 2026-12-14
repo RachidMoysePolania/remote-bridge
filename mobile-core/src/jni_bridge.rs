@@ -170,6 +170,41 @@ pub extern "system" fn Java_com_remotebridge_mobile_NativeBridge_pollIncomingCli
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_remotebridge_mobile_NativeBridge_pushScreenFrame(
+    env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    width: jint,
+    height: jint,
+    jpeg_bytes: jni::objects::JByteArray,
+) {
+    if width <= 0 || height <= 0 || jpeg_bytes.is_null() {
+        return;
+    }
+    if let Some(eng) = unsafe { (handle as *const MobileBridgeEngine).as_ref() } {
+        if let Ok(bytes) = env.convert_byte_array(jpeg_bytes) {
+            eng.push_screen_frame(width as u32, height as u32, bytes);
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_remotebridge_mobile_NativeBridge_pollIncomingRdpInputsJson(
+    env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) -> jstring {
+    let Some(eng) = (unsafe { (handle as *const MobileBridgeEngine).as_ref() }) else {
+        return std::ptr::null_mut();
+    };
+    let events = eng.poll_incoming_rdp_inputs();
+    if events.is_empty() {
+        return std::ptr::null_mut();
+    }
+    j_ok(&env, &events)
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_remotebridge_mobile_NativeBridge_listClientsJson(
     env: JNIEnv,
     _class: JClass,

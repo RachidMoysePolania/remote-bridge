@@ -43,6 +43,8 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     var status by mutableStateOf(MobileStatus())
     var bannerMessage by mutableStateOf<String?>(NativeBridge.loadError)
     var isBusy by mutableStateOf(false)
+    var isScreenSharing by mutableStateOf(ScreenCaptureService.isCapturing)
+    var isAccessibilityEnabled by mutableStateOf(RemoteControlAccessibilityService.isEnabled)
 
     // Controller state
     var clients by mutableStateOf<List<RemoteClient>>(emptyList())
@@ -81,6 +83,17 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
                 sharedDir.absolutePath,
                 deviceName,
             )
+            ScreenCaptureService.onFrameCaptured = { w, h, jpeg ->
+                val handle = engineHandle
+                if (handle != 0L) {
+                    NativeBridge.pushScreenFrame(handle, w, h, jpeg)
+                }
+            }
+            ScreenCaptureService.onCaptureStateChanged = { active ->
+                viewModelScope.launch(Dispatchers.Main) {
+                    isScreenSharing = active
+                }
+            }
             startPollingLoops()
         }
     }
@@ -91,8 +104,12 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
             var tick = 0
             while (isActive && engineHandle != 0L) {
                 val st = NativeBridge.parseStatus(NativeBridge.statusJson(engineHandle))
+                val accEnabled = RemoteControlAccessibilityService.isEnabled
+                val capActive = ScreenCaptureService.isCapturing
                 withContext(Dispatchers.Main) {
                     status = st
+                    isAccessibilityEnabled = accEnabled
+                    isScreenSharing = capActive
                 }
 
                 // Feed phone telemetry every 3s while Client Mode is connected
@@ -137,6 +154,29 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
 
                 tick++
                 delay(500)
+            }
+        }
+
+        // High-frequency incoming remote control input dispatcher (Server PC -> This Phone)
+        viewModelScope.launch(Dispatchers.IO) {
+            while (isActive && engineHandle != 0L) {
+                if (status.clientConnected) {
+                    val rawInputs = NativeBridge.pollIncomingRdpInputsJson(engineHandle)
+                    if (!rawInputs.isNullOrEmpty()) {
+                        val events = NativeBridge.parseIncomingRdpInputs(rawInputs)
+                        if (events.isNotEmpty()) {
+                            withContext(Dispatchers.Main) {
+                                val svc = RemoteControlAccessibilityService.instance
+                                for (ev in events) {
+                                    svc?.handleInput(ev)
+                                }
+                            }
+                        }
+                    }
+                    delay(25)
+                } else {
+                    delay(250)
+                }
             }
         }
 
@@ -480,8 +520,32 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
         return uri.lastPathSegment?.substringAfterLast('/')
     }
 
+    fun startScreenShare(resultCode: Int, data: Intent) {
+        val intent = Intent(appCtx, ScreenCaptureService::class.java).apply {
+            putExtra(ScreenCaptureService.EXTRA_RESULT_CODE, resultCode)
+            putExtra(ScreenCaptureService.EXTRA_RESULT_DATA, data)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            appCtx.startForegroundService(intent)
+        } else {
+            appCtx.startService(intent)
+        }
+        bannerMessage = "Screen sharing started — your Server PC can now view this phone"
+    }
+
+    fun stopScreenShare() {
+        val intent = Intent(appCtx, ScreenCaptureService::class.java).apply {
+            action = ScreenCaptureService.ACTION_STOP
+        }
+        appCtx.startService(intent)
+        isScreenSharing = false
+        bannerMessage = "Screen sharing stopped"
+    }
+
     override fun onCleared() {
         super.onCleared()
+        ScreenCaptureService.onFrameCaptured = null
+        ScreenCaptureService.onCaptureStateChanged = null
         if (engineHandle != 0L) {
             NativeBridge.destroyEngine(engineHandle)
             engineHandle = 0L

@@ -8,6 +8,21 @@ struct MobileStatus: Codable, Sendable {
     var last_error: String? = nil
     var terminal_active: Bool = false
     var rdp_active: Bool = false
+    var screen_sharing_requested: Bool = false
+}
+
+struct IncomingRdpInput: Codable, Sendable {
+    var kind: String
+    var x_norm: Float?
+    var y_norm: Float?
+    var button: UInt8?
+    var dx: Float?
+    var dy: Float?
+    var ch: String?
+    var key: String?
+    var text: String?
+    var name: String?
+    var action: String?
 }
 
 struct TelemetryInfo: Codable, Sendable {

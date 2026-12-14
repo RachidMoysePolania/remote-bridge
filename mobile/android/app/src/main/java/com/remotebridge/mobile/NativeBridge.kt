@@ -11,7 +11,20 @@ data class MobileStatus(
     val lastError: String? = null,
     val terminalActive: Boolean = false,
     val rdpActive: Boolean = false,
+    val screenSharingRequested: Boolean = false,
 )
+
+sealed class IncomingRdpInput {
+    data class MouseMove(val xNorm: Float, val yNorm: Float) : IncomingRdpInput()
+    data class MouseDown(val button: Int) : IncomingRdpInput()
+    data class MouseUp(val button: Int) : IncomingRdpInput()
+    data class MouseScroll(val dx: Float, val dy: Float) : IncomingRdpInput()
+    data class KeyChar(val ch: String) : IncomingRdpInput()
+    data class SpecialKey(val key: String) : IncomingRdpInput()
+    data class PasteText(val text: String) : IncomingRdpInput()
+    data class Shortcut(val name: String) : IncomingRdpInput()
+    data class Power(val action: String) : IncomingRdpInput()
+}
 
 data class TelemetryInfo(
     val cpuPercent: Float = 0f,
@@ -92,6 +105,8 @@ object NativeBridge {
 
     external fun pushLocalClipboard(handle: Long, text: String)
     external fun pollIncomingClipboard(handle: Long): String?
+    external fun pushScreenFrame(handle: Long, width: Int, height: Int, jpegBytes: ByteArray)
+    external fun pollIncomingRdpInputsJson(handle: Long): String?
 
     external fun listClientsJson(handle: Long): String
     external fun sendPower(handle: Long, targetId: String, action: String): String
@@ -138,7 +153,34 @@ object NativeBridge {
             lastError = data.optString("last_error").takeIf { it.isNotEmpty() && !data.isNull("last_error") },
             terminalActive = data.optBoolean("terminal_active", false),
             rdpActive = data.optBoolean("rdp_active", false),
+            screenSharingRequested = data.optBoolean("screen_sharing_requested", false),
         )
+    }
+
+    fun parseIncomingRdpInputs(raw: String): List<IncomingRdpInput> {
+        val arr = parseEnvelope(raw).getOrNull() as? JSONArray ?: return emptyList()
+        val out = mutableListOf<IncomingRdpInput>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            when (o.optString("kind")) {
+                "MouseMove" -> out += IncomingRdpInput.MouseMove(
+                    o.optDouble("x_norm", 0.5).toFloat(),
+                    o.optDouble("y_norm", 0.5).toFloat(),
+                )
+                "MouseDown" -> out += IncomingRdpInput.MouseDown(o.optInt("button", 0))
+                "MouseUp" -> out += IncomingRdpInput.MouseUp(o.optInt("button", 0))
+                "MouseScroll" -> out += IncomingRdpInput.MouseScroll(
+                    o.optDouble("dx", 0.0).toFloat(),
+                    o.optDouble("dy", 0.0).toFloat(),
+                )
+                "KeyChar" -> out += IncomingRdpInput.KeyChar(o.optString("ch", ""))
+                "SpecialKey" -> out += IncomingRdpInput.SpecialKey(o.optString("key", ""))
+                "PasteText" -> out += IncomingRdpInput.PasteText(o.optString("text", ""))
+                "Shortcut" -> out += IncomingRdpInput.Shortcut(o.optString("name", ""))
+                "Power" -> out += IncomingRdpInput.Power(o.optString("action", ""))
+            }
+        }
+        return out
     }
 
     fun parseClients(raw: String): Result<List<RemoteClient>> {

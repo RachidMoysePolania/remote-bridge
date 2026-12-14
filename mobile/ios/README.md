@@ -5,7 +5,9 @@ Native SwiftUI iOS app designed to build both:
 - **On macOS / GitHub Actions with `RemoteBridgeMobileFFI.xcframework` linked for full Rust QUIC + Global Relay transport**.
 
 ## Modes Supported
-- **Mobile Client Mode**: Registers the iPhone/iPad with a Remote Bridge Server (Direct IP:PORT, LAN `auto`, or Global Relay URL), exposing the app's `Documents/RemoteBridgeShared` folder, `UIPasteboard` clipboard sync, and live battery/RAM/storage telemetry.
+- **Mobile Client Mode (Server → iPhone Remote Screen)**: Registers the iPhone/iPad with a Remote Bridge Server (Direct IP:PORT, LAN `auto`, or Global Relay URL), sharing:
+  - **Live Screen Streaming (`ReplayKit` + in-app fallback)**: Tap **Start Screen Share (ReplayKit)** in the Connect tab to stream your iPhone screen live to your Windows Server's Remote Desktop viewer, complete with a live remote pointer overlay and clipboard text injection when the Server clicks/types. *(Note: Apple's iOS sandbox restricts third-party apps from injecting OS-wide synthetic touches into other apps.)*
+  - `Documents/RemoteBridgeShared` folder, `UIPasteboard` clipboard sync, peer port forwarding/SOCKS5, and live battery/RAM/storage telemetry.
 - **Mobile Controller Mode**: Control connected PCs with live Remote Desktop (touch/drag/keyboard), interactive Remote Terminal, direct QUIC File Explorer (with `fileImporter` upload & `ShareLink` download), and Power controls (Lock/Wake/Sleep).
 
 ## Building on Windows via WSL Ubuntu (`xtool`)
