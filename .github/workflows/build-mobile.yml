@@ -79,7 +79,11 @@ jobs:
       - name: Verify SwiftPM iOS compilation with linked XCFramework
         working-directory: mobile/ios
         run: |
-          xcodebuild -scheme RemoteBridgeMobile -destination "generic/platform=iOS" build CODE_SIGNING_ALLOWED=NO
+          set -o pipefail
+          xcodebuild -scheme RemoteBridgeMobile -destination "generic/platform=iOS" build CODE_SIGNING_ALLOWED=NO 2>&1 | tee /tmp/xcode.log || {
+            grep -E "error:" /tmp/xcode.log | head -n 20 | while IFS= read -r line; do echo "::error::$line"; done
+            exit 1
+          }
 
       - uses: actions/upload-artifact@v4
         with:

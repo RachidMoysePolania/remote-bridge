@@ -16,6 +16,9 @@ var targets: [Target] = [
         linkerSettings: hasRustFFI ? [
             .linkedFramework("Security"),
             .linkedFramework("SystemConfiguration"),
+            .linkedFramework("ReplayKit"),
+            .linkedFramework("CoreImage"),
+            .linkedFramework("CoreMedia"),
             .linkedLibrary("resolv"),
         ] : []
     )

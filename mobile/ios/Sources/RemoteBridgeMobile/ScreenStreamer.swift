@@ -20,25 +20,27 @@ final class IOSScreenStreamer: @unchecked Sendable {
         onResult: @escaping @Sendable (Bool, String) -> Void
     ) {
         stop()
-        lock.lock()
-        self.onFrame = onFrame
-        self.running = true
-        lock.unlock()
+        lock.withLock {
+            self.onFrame = onFrame
+            self.running = true
+        }
 
         let recorder = RPScreenRecorder.shared()
         if recorder.isAvailable {
-            recorder.startCapture { [weak self] sampleBuffer, sampleType, error in
-                guard let self, error == nil, sampleType == .video else { return }
-                self.processSampleBuffer(sampleBuffer)
-            } completionHandler: { [weak self] error in
-                if let error {
-                    // Fallback to in-app UIWindow capture if user/simulator cannot start ReplayKit
-                    self?.startWindowSnapshotFallback()
-                    onResult(true, "ReplayKit unavailable (\(error.localizedDescription)); using in-app screen stream")
-                } else {
-                    onResult(true, "iPhone screen sharing active (ReplayKit)")
+            recorder.startCapture(
+                handler: { [weak self] sampleBuffer, sampleType, error in
+                    guard let self, error == nil, sampleType == .video else { return }
+                    self.processSampleBuffer(sampleBuffer)
+                },
+                completionHandler: { [weak self] error in
+                    if let error {
+                        self?.startWindowSnapshotFallback()
+                        onResult(true, "ReplayKit unavailable (\(error.localizedDescription)); using in-app screen stream")
+                    } else {
+                        onResult(true, "iPhone screen sharing active (ReplayKit)")
+                    }
                 }
-            }
+            )
         } else {
             startWindowSnapshotFallback()
             onResult(true, "iPhone screen sharing active (in-app capture)")
@@ -46,12 +48,12 @@ final class IOSScreenStreamer: @unchecked Sendable {
     }
 
     func stop() {
-        lock.lock()
-        running = false
-        onFrame = nil
-        fallbackTask?.cancel()
-        fallbackTask = nil
-        lock.unlock()
+        lock.withLock {
+            running = false
+            onFrame = nil
+            fallbackTask?.cancel()
+            fallbackTask = nil
+        }
 
         let recorder = RPScreenRecorder.shared()
         if recorder.isRecording {
@@ -61,16 +63,13 @@ final class IOSScreenStreamer: @unchecked Sendable {
 
     private func processSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
         let now = CFAbsoluteTimeGetCurrent()
-        lock.lock()
-        let isRunning = running
-        let callback = onFrame
-        if !isRunning || (now - lastFrameTime) < 0.065 {
-            lock.unlock()
-            return
+        let callback: (@Sendable (UInt32, UInt32, Data) -> Void)? = lock.withLock {
+            if !running || (now - lastFrameTime) < 0.065 {
+                return nil
+            }
+            lastFrameTime = now
+            return onFrame
         }
-        lastFrameTime = now
-        lock.unlock()
-
         guard let callback, let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let rawW = CVPixelBufferGetWidth(pixelBuffer)
         let rawH = CVPixelBufferGetHeight(pixelBuffer)

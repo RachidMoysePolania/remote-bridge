@@ -26,6 +26,25 @@ private final class EngineBox: @unchecked Sendable {
     #endif
 }
 
+/// Thread-safe task container so `@MainActor` `BridgeViewModel.deinit` stays strictly `nonisolated` in Swift 6.0+.
+private final class TaskBag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var tasks: [Task<Void, Never>] = []
+
+    func store(_ task: Task<Void, Never>) {
+        lock.withLock { tasks.append(task) }
+    }
+
+    func cancelAll() {
+        let toCancel = lock.withLock {
+            let copy = tasks
+            tasks.removeAll()
+            return copy
+        }
+        for t in toCancel { t.cancel() }
+    }
+}
+
 @MainActor
 final class BridgeViewModel: ObservableObject {
     // Connection form
@@ -65,9 +84,7 @@ final class BridgeViewModel: ObservableObject {
     private let downloadsDirURL: URL
     private let engineBox: EngineBox
     private let screenStreamer = IOSScreenStreamer()
-    private var pollTask: Task<Void, Never>? = nil
-    private var rdpTask: Task<Void, Never>? = nil
-    private var remoteInputTask: Task<Void, Never>? = nil
+    private let taskBag = TaskBag()
     private var lastLocalClipboard: String = ""
 
     init() {
@@ -111,16 +128,14 @@ final class BridgeViewModel: ObservableObject {
     }
 
     deinit {
-        pollTask?.cancel()
-        rdpTask?.cancel()
-        remoteInputTask?.cancel()
+        taskBag.cancelAll()
         screenStreamer.stop()
     }
 
     private func startPolling() {
         #if canImport(RemoteBridgeMobileFFI)
         let box = self.engineBox
-        pollTask = Task { [weak self] in
+        taskBag.store(Task { [weak self] in
             var tick = 0
             while !Task.isCancelled {
                 guard let self else { break }
@@ -164,9 +179,9 @@ final class BridgeViewModel: ObservableObject {
                 tick += 1
                 try? await Task.sleep(nanoseconds: 500_000_000)
             }
-        }
+        })
 
-        rdpTask = Task { [weak self] in
+        taskBag.store(Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { break }
                 if self.status.rdp_active, let ptr = box.ptr {
@@ -181,9 +196,9 @@ final class BridgeViewModel: ObservableObject {
                     try? await Task.sleep(nanoseconds: 250_000_000)
                 }
             }
-        }
+        })
 
-        remoteInputTask = Task { [weak self] in
+        taskBag.store(Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { break }
                 if self.status.client_connected, let ptr = box.ptr {
@@ -200,7 +215,7 @@ final class BridgeViewModel: ObservableObject {
                     try? await Task.sleep(nanoseconds: 250_000_000)
                 }
             }
-        }
+        })
         #endif
     }
 
@@ -246,7 +261,7 @@ final class BridgeViewModel: ObservableObject {
                 #endif
             },
             onResult: { [weak self] active, msg in
-                Task { @MainActor [weak self] in
+                Task { @MainActor in
                     self?.isScreenSharing = active
                     self?.bannerMessage = msg
                 }
