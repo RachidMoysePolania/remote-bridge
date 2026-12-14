@@ -40,35 +40,54 @@ jobs:
           name: release-windows-x64
           path: dist/*.zip
 
-  build-macos:
-    name: macOS ${{ matrix.arch }} (Server, Client & Relay)
+  build-apple:
+    name: macOS (arm64 + x86_64) & iOS (XCFramework + SwiftUI)
     runs-on: macos-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: arm64
-            target: aarch64-apple-darwin
-          - arch: x86_64
-            target: x86_64-apple-darwin
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin,aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
       - uses: Swatinem/rust-cache@v2
-      - name: Build macOS Server, Client & Relay
-        run: cargo build --release -p server -p client -p relay --target ${{ matrix.target }}
-      - name: Package macOS release archives
+      - name: Build macOS arm64 (Server, Client & Relay)
+        run: cargo build --release -p server -p client -p relay --target aarch64-apple-darwin
+      - name: Build macOS x86_64 (Server, Client & Relay)
+        run: cargo build --release -p server -p client -p relay --target x86_64-apple-darwin
+      - name: Build iOS RemoteBridgeMobileFFI.xcframework
+        run: |
+          chmod +x mobile/ios/build-xcframework.sh
+          ./mobile/ios/build-xcframework.sh
+      - name: Build iOS SwiftUI app with linked Rust XCFramework
+        working-directory: mobile/ios
+        run: |
+          xcodebuild \
+            -scheme RemoteBridgeMobile \
+            -destination "generic/platform=iOS" \
+            -configuration Release \
+            -derivedDataPath .derived \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+      - name: Package macOS & iOS release archives
         run: |
           mkdir -p dist
-          tar -czf "dist/remote-bridge-server-macos-${{ matrix.arch }}.tar.gz" -C "target/${{ matrix.target }}/release" server
-          tar -czf "dist/remote-bridge-client-macos-${{ matrix.arch }}.tar.gz" -C "target/${{ matrix.target }}/release" client
-          tar -czf "dist/remote-bridge-relay-macos-${{ matrix.arch }}.tar.gz" -C "target/${{ matrix.target }}/release" relay
+          tar -czf dist/remote-bridge-server-macos-arm64.tar.gz -C target/aarch64-apple-darwin/release server
+          tar -czf dist/remote-bridge-client-macos-arm64.tar.gz -C target/aarch64-apple-darwin/release client
+          tar -czf dist/remote-bridge-relay-macos-arm64.tar.gz -C target/aarch64-apple-darwin/release relay
+          tar -czf dist/remote-bridge-server-macos-x86_64.tar.gz -C target/x86_64-apple-darwin/release server
+          tar -czf dist/remote-bridge-client-macos-x86_64.tar.gz -C target/x86_64-apple-darwin/release client
+          tar -czf dist/remote-bridge-relay-macos-x86_64.tar.gz -C target/x86_64-apple-darwin/release relay
+          (cd mobile/ios/Frameworks && zip -r ../../../dist/remote-bridge-ios-xcframework.zip RemoteBridgeMobileFFI.xcframework)
+          tar -czf dist/remote-bridge-ios-swift-package.tar.gz \
+            --exclude='mobile/ios/.derived' \
+            --exclude='mobile/ios/.build' \
+            --exclude='mobile/ios/xtool' \
+            mobile/ios
       - uses: actions/upload-artifact@v4
         with:
-          name: release-macos-${{ matrix.arch }}
-          path: dist/*.tar.gz
+          name: release-apple
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
 
   build-linux:
     name: Linux x64 (Server, Client & Relay)
@@ -134,48 +153,9 @@ jobs:
           name: release-android
           path: dist/remote-bridge-android.apk
 
-  build-ios:
-    name: iOS XCFramework & App Bundle (Client + Controller)
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
-      - uses: Swatinem/rust-cache@v2
-      - name: Build RemoteBridgeMobileFFI.xcframework
-        run: |
-          chmod +x mobile/ios/build-xcframework.sh
-          ./mobile/ios/build-xcframework.sh
-      - name: Build iOS SwiftUI app with linked Rust XCFramework
-        working-directory: mobile/ios
-        run: |
-          xcodebuild \
-            -scheme RemoteBridgeMobile \
-            -destination "generic/platform=iOS" \
-            -configuration Release \
-            -derivedDataPath .derived \
-            CODE_SIGNING_ALLOWED=NO \
-            build
-      - name: Package iOS release artifacts
-        run: |
-          mkdir -p dist
-          (cd mobile/ios/Frameworks && zip -r ../../../dist/remote-bridge-ios-xcframework.zip RemoteBridgeMobileFFI.xcframework)
-          tar -czf dist/remote-bridge-ios-swift-package.tar.gz \
-            --exclude='mobile/ios/.derived' \
-            --exclude='mobile/ios/.build' \
-            --exclude='mobile/ios/xtool' \
-            mobile/ios
-      - uses: actions/upload-artifact@v4
-        with:
-          name: release-ios
-          path: |
-            dist/remote-bridge-ios-xcframework.zip
-            dist/remote-bridge-ios-swift-package.tar.gz
-
   publish-release:
     name: Publish GitHub Release
-    needs: [build-windows, build-macos, build-linux, build-android, build-ios]
+    needs: [build-windows, build-apple, build-linux, build-android]
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.create_release == true && inputs.release_tag != '')
     runs-on: ubuntu-latest
     steps:

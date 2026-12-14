@@ -16,6 +16,10 @@ on:
       - ".github/workflows/build-mobile.yml"
   workflow_dispatch:
 
+concurrency:
+  group: mobile-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-android:
     name: Build Android APK (Rust JNI + Compose)
