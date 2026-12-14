@@ -48,7 +48,7 @@ struct FileListEnumPayload: Codable, Sendable {
     var Err: String?
 }
 
-struct FfiEnvelope<T: Decodable>: Decodable {
+struct FfiEnvelope<T: Decodable & Sendable>: Decodable, Sendable {
     var ok: Bool
     var data: T?
     var error: String?

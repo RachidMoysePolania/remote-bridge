@@ -179,7 +179,7 @@ final class BridgeViewModel: ObservableObject {
     }
 
     #if canImport(RemoteBridgeMobileFFI)
-    private static func takeCString(_ ptr: UnsafeMutablePointer<CChar>?) -> String? {
+    nonisolated private static func takeCString(_ ptr: UnsafeMutablePointer<CChar>?) -> String? {
         guard let ptr else { return nil }
         defer { rb_free_string(ptr) }
         return String(cString: ptr)
@@ -237,7 +237,7 @@ final class BridgeViewModel: ObservableObject {
 
     func connect() {
         #if canImport(RemoteBridgeMobileFFI)
-        guard let ptr = engineBox.ptr else {
+        guard engineBox.ptr != nil else {
             bannerMessage = "Rust mobile-core engine not initialized"
             return
         }
