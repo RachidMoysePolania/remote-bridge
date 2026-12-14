@@ -11,12 +11,14 @@ use crate::{
         unmount_webdav_os, TrayController,
     },
     rdp::RemoteDesktopWindow,
+    relay::RelayManager,
     state::{
         hash_str, load_app_icon_image, ActivityLevel, ActivityLog, ClientRegistry, ClientSession,
         ClipboardSyncHandle, PendingRegistry, PortForwardEntry, ReverseForwardEntry,
         ReverseTargetMap, SettingsStore, MAX_CLIPBOARD_BYTES,
     },
     terminal::RemoteTerminalWindow,
+    tls::ServerTlsIdentity,
 };
 use anyhow::Result;
 use gpui::{
@@ -104,6 +106,13 @@ pub fn parse_reverse_forward_spec(raw: &str) -> Result<(u16, u16)> {
     Ok((port, port))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActiveTextField {
+    None,
+    CustomForward,
+    RelayUrl,
+}
+
 pub struct DashboardView {
     registry: ClientRegistry,
     pending_approvals: PendingRegistry,
@@ -111,6 +120,8 @@ pub struct DashboardView {
     auth_store: Arc<AuthStore>,
     settings_store: Arc<SettingsStore>,
     activity: ActivityLog,
+    relay_manager: RelayManager,
+    tls_identity: Arc<ServerTlsIdentity>,
     tray: TrayController,
     cert_fingerprint: String,
     listen_port: u16,
@@ -125,7 +136,8 @@ pub struct DashboardView {
     next_forward_id: u64,
     show_activity_log: bool,
     custom_fwd_input: String,
-    fwd_input_active: bool,
+    relay_url_input: String,
+    active_field: ActiveTextField,
     focus_handle: FocusHandle,
 }
 
@@ -144,6 +156,8 @@ impl DashboardView {
         auth_store: Arc<AuthStore>,
         settings_store: Arc<SettingsStore>,
         activity: ActivityLog,
+        relay_manager: RelayManager,
+        tls_identity: Arc<ServerTlsIdentity>,
         tray: TrayController,
         cert_fingerprint: String,
         listen_port: u16,
@@ -248,6 +262,7 @@ impl DashboardView {
         .detach();
 
         let focus_handle = cx.focus_handle();
+        let initial_relay_url = settings_store.get().relay_url;
 
         Self {
             registry,
@@ -256,6 +271,8 @@ impl DashboardView {
             auth_store,
             settings_store,
             activity,
+            relay_manager,
+            tls_identity,
             tray,
             cert_fingerprint,
             listen_port,
@@ -275,9 +292,57 @@ impl DashboardView {
             next_forward_id: 1,
             show_activity_log: false,
             custom_fwd_input: String::new(),
-            fwd_input_active: false,
+            relay_url_input: initial_relay_url,
+            active_field: ActiveTextField::None,
             focus_handle,
         }
+    }
+
+    fn toggle_global_relay(&mut self, cx: &mut Context<Self>) {
+        let snap = self.relay_manager.snapshot();
+        if snap.active || snap.connecting {
+            self.relay_manager.stop(&self.activity);
+            self.settings_store.update(|s| s.auto_start_relay = false);
+            self.status_banner = "URL Pública Global detenida.".into();
+            cx.notify();
+            return;
+        }
+
+        let url = self.relay_url_input.trim().to_string();
+        if url.is_empty() {
+            self.status_banner =
+                "Ingresa la URL de tu Relay (ej. https://bridge.tudominio.com o http://IP.nip.io) antes de publicar."
+                    .into();
+            cx.notify();
+            return;
+        }
+
+        let secret = self.settings_store.get().relay_secret;
+        self.settings_store.update(|s| {
+            s.relay_url = url.clone();
+            s.auto_start_relay = true;
+        });
+
+        match self.relay_manager.start(
+            url.clone(),
+            secret,
+            self.tls_identity.clone(),
+            self.registry.clone(),
+            self.pending_approvals.clone(),
+            self.reverse_targets.clone(),
+            self.auth_store.clone(),
+            self.settings_store.clone(),
+            self.activity.clone(),
+            self.tokio_handle.clone(),
+        ) {
+            Ok(()) => {
+                self.status_banner = format!("Publicando túnel global en {}...", url).into();
+            }
+            Err(e) => {
+                self.status_banner = format!("URL de Relay inválida: {}", e).into();
+            }
+        }
+        cx.notify();
     }
 
     fn regenerate_token(&mut self, cx: &mut Context<Self>) {
@@ -994,6 +1059,21 @@ impl DashboardView {
 
         let settings = self.settings_store.get();
         let log_count = self.activity.snapshot().len();
+        let relay_snap = self.relay_manager.snapshot();
+        let relay_is_on = relay_snap.active || relay_snap.connecting;
+        let relay_input_focused = self.active_field == ActiveTextField::RelayUrl;
+        let relay_url_display = if self.relay_url_input.is_empty() {
+            if relay_input_focused {
+                "https://bridge.tudominio.com▌".to_string()
+            } else {
+                "URL Relay (ej. https://bridge.midominio.com)".to_string()
+            }
+        } else if relay_input_focused {
+            format!("{}▌", self.relay_url_input)
+        } else {
+            self.relay_url_input.clone()
+        };
+        let token_for_cmd = token_str.clone();
 
         div()
             .flex_shrink_0()
@@ -1234,6 +1314,224 @@ impl DashboardView {
                                     .child(if fp_copied { "Copiada" } else { "SHA256" }),
                             ),
                     ),
+            )
+            .child(
+                div()
+                    .px_3()
+                    .py_2p5()
+                    .border_b_1()
+                    .border_color(rgb(0x27272a))
+                    .bg(rgb(0x0d1016))
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .w(px(7.0))
+                                            .h(px(7.0))
+                                            .rounded_full()
+                                            .bg(if relay_snap.active {
+                                                rgb(0x22c55e)
+                                            } else if relay_snap.connecting {
+                                                rgb(0xeab308)
+                                            } else {
+                                                rgb(0x52525b)
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0x93c5fd))
+                                            .child("URL PÚBLICA GLOBAL"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-toggle-relay")
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(if relay_is_on {
+                                        rgb(0x991b1b)
+                                    } else {
+                                        rgb(0x16a34a)
+                                    })
+                                    .hover(|s| s.bg(rgb(0x3f3f46)))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xffffff))
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.toggle_global_relay(cx);
+                                    }))
+                                    .child(if relay_is_on { "Detener" } else { "Publicar" }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("relay-url-input")
+                            .w_full()
+                            .min_w(px(0.0))
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .bg(rgb(0x18181b))
+                            .border_1()
+                            .border_color(if relay_input_focused {
+                                rgb(0x3b82f6)
+                            } else {
+                                rgb(0x27272a)
+                            })
+                            .cursor_text()
+                            .font_family(mono_font_name())
+                            .text_xs()
+                            .truncate()
+                            .text_color(if self.relay_url_input.is_empty() {
+                                rgb(0x71717a)
+                            } else {
+                                rgb(0xe4e4e7)
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|view, _ev: &MouseDownEvent, window, cx| {
+                                    view.active_field = ActiveTextField::RelayUrl;
+                                    window.focus(&view.focus_handle, cx);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(relay_url_display),
+                    )
+                    .when_some(relay_snap.public_url.clone(), |this, pub_url| {
+                        let url_copy = pub_url.clone();
+                        let cmd_copy = format!(
+                            "./client --token {} {} .",
+                            token_for_cmd, pub_url
+                        );
+                        let url_copied = self.copied_tag == Some("relay_url");
+                        let cmd_copied = self.copied_tag == Some("relay_cmd");
+                        this.child(
+                            div()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .p_2()
+                                .rounded_md()
+                                .bg(rgb(0x06201a))
+                                .border_1()
+                                .border_color(rgb(0x166534))
+                                .flex()
+                                .flex_col()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w(px(0.0))
+                                        .truncate()
+                                        .font_family(mono_font_name())
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(rgb(0x34d399))
+                                        .child(pub_url),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .id("copy-public-url")
+                                                .flex_1()
+                                                .py_0p5()
+                                                .rounded_sm()
+                                                .bg(if url_copied {
+                                                    rgb(0x16a34a)
+                                                } else {
+                                                    rgb(0x18181b)
+                                                })
+                                                .hover(|s| s.bg(rgb(0x27272a)))
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(rgb(0xffffff))
+                                                .on_click(cx.listener(move |view, _, _, cx| {
+                                                    view.copy_text(
+                                                        "relay_url",
+                                                        url_copy.clone(),
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child(if url_copied {
+                                                    "¡Copiada!"
+                                                } else {
+                                                    "Copiar URL"
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("copy-public-cmd")
+                                                .flex_1()
+                                                .py_0p5()
+                                                .rounded_sm()
+                                                .bg(if cmd_copied {
+                                                    rgb(0x16a34a)
+                                                } else {
+                                                    rgb(0x0284c7)
+                                                })
+                                                .hover(|s| s.bg(rgb(0x0369a1)))
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(rgb(0xffffff))
+                                                .on_click(cx.listener(move |view, _, _, cx| {
+                                                    view.copy_text(
+                                                        "relay_cmd",
+                                                        cmd_copy.clone(),
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child(if cmd_copied {
+                                                    "¡Copiado!"
+                                                } else {
+                                                    "Copiar Comando"
+                                                }),
+                                        ),
+                                ),
+                        )
+                    })
+                    .when_some(relay_snap.last_error, |this, err| {
+                        this.child(
+                            div()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_xs()
+                                .text_color(rgb(0xf87171))
+                                .child(err),
+                        )
+                    }),
             )
             .when(!pending.is_empty(), |this| {
                 this.child(
@@ -2732,13 +3030,14 @@ impl DashboardView {
         let forwards_owned: Vec<PortForwardEntry> = forwards.to_vec();
         let reverse_owned: Vec<ReverseForwardEntry> = reverse_forwards.to_vec();
 
+        let fwd_focused = self.active_field == ActiveTextField::CustomForward;
         let input_placeholder = if self.custom_fwd_input.is_empty() {
-            if self.fwd_input_active {
+            if fwd_focused {
                 "Escribe puerto o host:puerto (ej. 8080, 10.0.0.5:5432, 9000->80)▌".to_string()
             } else {
                 "Clic aquí para puerto personalizado (ej. 8080, 10.0.0.5:5432 o 11434)".to_string()
             }
-        } else if self.fwd_input_active {
+        } else if fwd_focused {
             format!("{}▌", self.custom_fwd_input)
         } else {
             self.custom_fwd_input.clone()
@@ -2895,7 +3194,7 @@ impl DashboardView {
                             .rounded_md()
                             .bg(rgb(0x09090b))
                             .border_1()
-                            .border_color(if self.fwd_input_active {
+                            .border_color(if fwd_focused {
                                 rgb(0x3b82f6)
                             } else {
                                 rgb(0x27272a)
@@ -2912,7 +3211,7 @@ impl DashboardView {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|view, _ev: &MouseDownEvent, window, cx| {
-                                    view.fwd_input_active = true;
+                                    view.active_field = ActiveTextField::CustomForward;
                                     window.focus(&view.focus_handle, cx);
                                     cx.notify();
                                 }),
@@ -3230,40 +3529,72 @@ impl Render for DashboardView {
             .flex()
             .flex_row()
             .on_key_down(cx.listener(|view, ev: &KeyDownEvent, _, cx| {
-                if !view.fwd_input_active {
+                let active = view.active_field;
+                if active == ActiveTextField::None {
                     return;
                 }
                 let mods = ev.keystroke.modifiers;
                 let key = ev.keystroke.key.to_lowercase();
                 if (mods.control || mods.platform) && key == "v" {
                     if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
-                        view.custom_fwd_input.push_str(text.trim());
+                        let clean = text.trim();
+                        match active {
+                            ActiveTextField::CustomForward => view.custom_fwd_input.push_str(clean),
+                            ActiveTextField::RelayUrl => view.relay_url_input.push_str(clean),
+                            ActiveTextField::None => {}
+                        }
                         cx.notify();
                     }
                     return;
                 }
                 match key.as_str() {
-                    "enter" | "return" => {
-                        if let Some(id) = view.selected_client {
-                            view.submit_custom_direct_forward(id, cx);
+                    "enter" | "return" => match active {
+                        ActiveTextField::CustomForward => {
+                            if let Some(id) = view.selected_client {
+                                view.submit_custom_direct_forward(id, cx);
+                            }
                         }
-                    }
+                        ActiveTextField::RelayUrl => {
+                            view.active_field = ActiveTextField::None;
+                            view.toggle_global_relay(cx);
+                        }
+                        ActiveTextField::None => {}
+                    },
                     "backspace" => {
-                        view.custom_fwd_input.pop();
+                        match active {
+                            ActiveTextField::CustomForward => {
+                                view.custom_fwd_input.pop();
+                            }
+                            ActiveTextField::RelayUrl => {
+                                view.relay_url_input.pop();
+                            }
+                            ActiveTextField::None => {}
+                        }
                         cx.notify();
                     }
                     "escape" => {
-                        view.fwd_input_active = false;
+                        view.active_field = ActiveTextField::None;
                         cx.notify();
                     }
                     _ => {
                         if !mods.control && !mods.alt && !mods.platform {
                             if let Some(ref kc) = ev.keystroke.key_char {
-                                if !kc.chars().any(|c| c.is_control())
-                                    && view.custom_fwd_input.len() < 64
-                                {
-                                    view.custom_fwd_input.push_str(kc);
-                                    cx.notify();
+                                if !kc.chars().any(|c| c.is_control()) {
+                                    match active {
+                                        ActiveTextField::CustomForward
+                                            if view.custom_fwd_input.len() < 64 =>
+                                        {
+                                            view.custom_fwd_input.push_str(kc);
+                                            cx.notify();
+                                        }
+                                        ActiveTextField::RelayUrl
+                                            if view.relay_url_input.len() < 180 =>
+                                        {
+                                            view.relay_url_input.push_str(kc);
+                                            cx.notify();
+                                        }
+                                        _ => {}
+                                    }
                                 }
                             }
                         }

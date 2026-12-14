@@ -206,11 +206,15 @@ impl ActivityLog {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ServerSettings {
     pub listen_port: u16,
     pub minimize_to_tray: bool,
     pub auto_start_socks: bool,
     pub auto_start_clipboard: bool,
+    pub relay_url: String,
+    pub relay_secret: String,
+    pub auto_start_relay: bool,
 }
 
 impl Default for ServerSettings {
@@ -220,6 +224,9 @@ impl Default for ServerSettings {
             minimize_to_tray: true,
             auto_start_socks: false,
             auto_start_clipboard: false,
+            relay_url: std::env::var("REMOTE_BRIDGE_RELAY").unwrap_or_default(),
+            relay_secret: std::env::var("REMOTE_BRIDGE_RELAY_SECRET").unwrap_or_default(),
+            auto_start_relay: false,
         }
     }
 }

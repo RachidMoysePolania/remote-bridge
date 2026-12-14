@@ -874,7 +874,9 @@ dependencies = [
  "protocol",
  "quinn",
  "rustls",
+ "rustls-native-certs",
  "tokio",
+ "tokio-rustls",
  "uuid",
  "xcap",
 ]
@@ -5398,6 +5400,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
+name = "relay"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bincode",
+ "dashmap",
+ "protocol",
+ "quinn",
+ "rcgen",
+ "rustls",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "renderdoc-sys"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5888,11 +5905,13 @@ dependencies = [
  "rcgen",
  "resvg",
  "rustls",
+ "rustls-native-certs",
  "serde",
  "serde_json",
  "tempfile",
  "tiny-skia",
  "tokio",
+ "tokio-rustls",
  "uuid",
  "zune-jpeg",
 ]
@@ -6510,6 +6529,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "tokio-rustls"
+version = "0.26.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c9cc2678c2cdd569ef8215e2afd7954ada2ae20b4fdd2c5fe6139a3b02d105db"
+dependencies = [
+ "rustls",
+ "tokio",
 ]
 
 [[package]]

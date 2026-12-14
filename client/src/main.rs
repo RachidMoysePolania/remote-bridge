@@ -2,6 +2,7 @@
 
 mod autostart;
 mod features;
+mod relay;
 mod tls;
 
 use anyhow::Result;
@@ -165,6 +166,40 @@ async fn run_client(cfg: autostart::RunConfig) -> Result<()> {
     let known_servers_path = autostart::known_servers_path();
 
     loop {
+        if let Some(ref raw_relay_url) = cfg.relay_url {
+            let parsed = protocol::relay::RelayClientUrl::parse(raw_relay_url)
+                .map_err(|e| anyhow::anyhow!(e))?;
+            let client_config = tls::build_client_config(
+                parsed.original_url.clone(),
+                cfg.cert_fingerprint.clone(),
+                cfg.trust_new_cert,
+                known_servers_path.clone(),
+            )?;
+
+            println!("🌐 Conectando al servidor vía URL pública {}...", parsed.original_url);
+            match relay::connect_over_relay(&parsed, client_config).await {
+                Ok(handle) => {
+                    let res = run_connected_session(
+                        handle.conn.clone(),
+                        &parsed.original_url,
+                        &info,
+                        cfg.auth_token.as_deref(),
+                        webdav_addr,
+                        &cfg.webdav_root,
+                    )
+                    .await;
+                    drop(handle);
+                    match res {
+                        Ok(_) => println!("Conexión cerrada limpiamente."),
+                        Err(e) => eprintln!("⚠️ Conexión perdida ({}). Reintentando en 5s...", e),
+                    }
+                }
+                Err(e) => eprintln!("⚠️ Error conectando al Relay ({}). Reintentando en 5s...", e),
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            continue;
+        }
+
         let target_addr = if cfg.auto_discover {
             println!("🔎 Buscando servidor Remote Bridge en la red LAN (UDP :4434)...");
             let discovered = tokio::task::spawn_blocking(|| {
@@ -233,7 +268,26 @@ async fn connect_and_run(
     let conn = endpoint
         .connect_with(client_config, server_addr, "localhost")?
         .await?;
-    println!("🔒 Túnel QUIC establecido con {}", server_addr);
+    run_connected_session(
+        conn,
+        &server_addr.to_string(),
+        info,
+        auth_token,
+        webdav_addr,
+        webdav_root,
+    )
+    .await
+}
+
+async fn run_connected_session(
+    conn: Connection,
+    display_target: &str,
+    info: &ClientInfo,
+    auth_token: Option<&str>,
+    webdav_addr: SocketAddr,
+    webdav_root: &PathBuf,
+) -> Result<()> {
+    println!("🔒 Túnel QUIC establecido con {}", display_target);
 
     // Solo evitar suspensión mientras haya una sesión activa con el servidor (ahorra batería)
     let _system_awake = keepawake::Builder::default()

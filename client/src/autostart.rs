@@ -36,6 +36,7 @@ pub enum CliAction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunConfig {
     pub server_addr: SocketAddr,
+    pub relay_url: Option<String>,
     pub auto_discover: bool,
     pub webdav_root: PathBuf,
     pub auth_token: Option<String>,
@@ -47,9 +48,22 @@ pub struct RunConfig {
     pub launched_from_app_bundle: bool,
 }
 
+impl RunConfig {
+    pub fn target_cli_arg(&self) -> String {
+        if let Some(ref url) = self.relay_url {
+            url.clone()
+        } else if self.auto_discover {
+            "auto".to_string()
+        } else {
+            self.server_addr.to_string()
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SavedConfig {
     pub server_addr: SocketAddr,
+    pub relay_url: Option<String>,
     pub webdav_root: PathBuf,
     pub auth_token: Option<String>,
     pub cert_fingerprint: Option<String>,
@@ -145,25 +159,45 @@ where
         daemon = true;
     }
 
-    let (server_addr, auto_discover): (SocketAddr, bool) = match positional.first() {
-        Some(addr_str) if addr_str.eq_ignore_ascii_case("auto") => (
-            saved
-                .as_ref()
-                .map(|c| c.server_addr)
-                .unwrap_or_else(|| "127.0.0.1:4433".parse().unwrap()),
-            true,
-        ),
-        Some(addr_str) => (
-            addr_str
-                .parse()
-                .with_context(|| format!("Dirección de servidor inválida: {}", addr_str))?,
-            false,
-        ),
-        None => match saved.as_ref() {
-            Some(c) => (c.server_addr, false),
-            None => ("127.0.0.1:4433".parse().unwrap(), true),
-        },
-    };
+    let (server_addr, relay_url, auto_discover): (SocketAddr, Option<String>, bool) =
+        match positional.first() {
+            Some(addr_str) if addr_str.eq_ignore_ascii_case("auto") => (
+                saved
+                    .as_ref()
+                    .map(|c| c.server_addr)
+                    .unwrap_or_else(|| "127.0.0.1:4433".parse().unwrap()),
+                None,
+                true,
+            ),
+            Some(addr_str)
+                if addr_str.starts_with("https://")
+                    || addr_str.starts_with("http://")
+                    || addr_str.starts_with("rb://")
+                    || addr_str.starts_with("rb+http://") =>
+            {
+                let parsed = protocol::relay::RelayClientUrl::parse(addr_str)
+                    .map_err(|e| anyhow::anyhow!("URL de túnel inválida: {}", e))?;
+                (
+                    saved
+                        .as_ref()
+                        .map(|c| c.server_addr)
+                        .unwrap_or_else(|| "127.0.0.1:4433".parse().unwrap()),
+                    Some(parsed.original_url),
+                    false,
+                )
+            }
+            Some(addr_str) => (
+                addr_str
+                    .parse()
+                    .with_context(|| format!("Dirección de servidor inválida: {}", addr_str))?,
+                None,
+                false,
+            ),
+            None => match saved.as_ref() {
+                Some(c) => (c.server_addr, c.relay_url.clone(), false),
+                None => ("127.0.0.1:4433".parse().unwrap(), None, true),
+            },
+        };
 
     let raw_root = match positional.get(1) {
         Some(path_str) => PathBuf::from(path_str),
@@ -190,6 +224,7 @@ where
 
     Ok(CliAction::Run(RunConfig {
         server_addr,
+        relay_url,
         auto_discover,
         webdav_root,
         auth_token,
@@ -347,6 +382,9 @@ pub fn serialize_saved_config(cfg: &SavedConfig) -> String {
         cfg.server_addr,
         cfg.webdav_root.to_string_lossy()
     );
+    if let Some(ref url) = cfg.relay_url {
+        out.push_str(&format!("relay_url={}\n", url));
+    }
     if let Some(ref tok) = cfg.auth_token {
         out.push_str(&format!("auth_token={}\n", tok));
     }
@@ -358,6 +396,7 @@ pub fn serialize_saved_config(cfg: &SavedConfig) -> String {
 
 pub fn parse_saved_config(content: &str) -> Option<SavedConfig> {
     let mut server_addr: Option<SocketAddr> = None;
+    let mut relay_url: Option<String> = None;
     let mut webdav_root: Option<PathBuf> = None;
     let mut auth_token: Option<String> = None;
     let mut cert_fingerprint: Option<String> = None;
@@ -365,6 +404,10 @@ pub fn parse_saved_config(content: &str) -> Option<SavedConfig> {
         let trimmed = line.trim();
         if let Some(val) = trimmed.strip_prefix("server_addr=") {
             server_addr = val.trim().parse().ok();
+        } else if let Some(val) = trimmed.strip_prefix("relay_url=") {
+            if !val.trim().is_empty() {
+                relay_url = Some(val.trim().to_string());
+            }
         } else if let Some(val) = trimmed.strip_prefix("webdav_root=") {
             if !val.trim().is_empty() {
                 webdav_root = Some(PathBuf::from(val.trim()));
@@ -381,6 +424,7 @@ pub fn parse_saved_config(content: &str) -> Option<SavedConfig> {
     }
     Some(SavedConfig {
         server_addr: server_addr?,
+        relay_url,
         webdav_root: webdav_root?,
         auth_token,
         cert_fingerprint,
@@ -389,6 +433,7 @@ pub fn parse_saved_config(content: &str) -> Option<SavedConfig> {
 
 fn save_config(
     server_addr: SocketAddr,
+    relay_url: Option<String>,
     webdav_root: &Path,
     auth_token: Option<String>,
     cert_fingerprint: Option<String>,
@@ -399,6 +444,7 @@ fn save_config(
     }
     let content = serialize_saved_config(&SavedConfig {
         server_addr,
+        relay_url,
         webdav_root: webdav_root.to_path_buf(),
         auth_token,
         cert_fingerprint,
@@ -528,7 +574,7 @@ fn stop_previous_pid_instance() {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn spawn_detached_daemon(exe: &Path, server_addr: SocketAddr, webdav_root: &Path) -> Result<()> {
+fn spawn_detached_daemon(exe: &Path, target_arg: &str, webdav_root: &Path) -> Result<()> {
     stop_previous_pid_instance();
 
     let log_path = prepare_log_file()?;
@@ -540,7 +586,7 @@ fn spawn_detached_daemon(exe: &Path, server_addr: SocketAddr, webdav_root: &Path
 
     let mut cmd = Command::new(exe);
     cmd.arg("--daemon")
-        .arg(server_addr.to_string())
+        .arg(target_arg)
         .arg(webdav_root)
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout_file))
@@ -565,10 +611,12 @@ pub fn install_and_launch_background(cfg: &RunConfig) -> Result<()> {
     let log_path = prepare_log_file()?;
     let _ = save_config(
         cfg.server_addr,
+        cfg.relay_url.clone(),
         &cfg.webdav_root,
         cfg.auth_token.clone(),
         cfg.cert_fingerprint.clone(),
     );
+    let target_arg = cfg.target_cli_arg();
 
     #[cfg(target_os = "macos")]
     {
@@ -615,7 +663,7 @@ pub fn install_and_launch_background(cfg: &RunConfig) -> Result<()> {
     #[cfg(target_os = "windows")]
     {
         if cfg.install_autostart {
-            let run_cmd = build_windows_run_command(&exe, cfg.server_addr, &cfg.webdav_root);
+            let run_cmd = build_windows_run_command(&exe, &target_arg, &cfg.webdav_root);
             let output = Command::new("reg")
                 .args([
                     "add",
@@ -641,7 +689,7 @@ pub fn install_and_launch_background(cfg: &RunConfig) -> Result<()> {
             }
         }
 
-        spawn_detached_daemon(&exe, cfg.server_addr, &cfg.webdav_root)?;
+        spawn_detached_daemon(&exe, &target_arg, &cfg.webdav_root)?;
         if cfg.install_autostart {
             println!(
                 "✅ Inicio automático configurado en Windows y cliente activo en segundo plano."
@@ -663,7 +711,7 @@ pub fn install_and_launch_background(cfg: &RunConfig) -> Result<()> {
             let icon_path = install_linux_icon().ok();
             let content = build_linux_desktop_entry(
                 &exe,
-                cfg.server_addr,
+                &target_arg,
                 &cfg.webdav_root,
                 icon_path.as_deref(),
             );
@@ -676,7 +724,7 @@ pub fn install_and_launch_background(cfg: &RunConfig) -> Result<()> {
             println!("✅ Cliente iniciado en segundo plano.");
         }
 
-        spawn_detached_daemon(&exe, cfg.server_addr, &cfg.webdav_root)?;
+        spawn_detached_daemon(&exe, &target_arg, &cfg.webdav_root)?;
         println!("📝 Logs: {}", log_path.display());
         Ok(())
     }
@@ -1048,13 +1096,13 @@ fn quote_windows_arg(arg: &str) -> String {
 #[cfg(any(target_os = "windows", test))]
 pub fn build_windows_run_command(
     exe: &Path,
-    server_addr: SocketAddr,
+    target_arg: &str,
     webdav_root: &Path,
 ) -> String {
     format!(
         "{} --daemon {} {}",
         quote_windows_arg(&exe.to_string_lossy()),
-        server_addr,
+        quote_windows_arg(target_arg),
         quote_windows_arg(&webdav_root.to_string_lossy())
     )
 }
@@ -1089,7 +1137,7 @@ fn install_linux_icon() -> Result<PathBuf> {
 #[cfg(any(all(not(target_os = "windows"), not(target_os = "macos")), test))]
 pub fn build_linux_desktop_entry(
     exe: &Path,
-    server_addr: SocketAddr,
+    target_arg: &str,
     webdav_root: &Path,
     icon_path: Option<&Path>,
 ) -> String {
@@ -1108,7 +1156,7 @@ pub fn build_linux_desktop_entry(
          NoDisplay=true\n\
          X-GNOME-Autostart-enabled=true\n",
         escape_desktop_arg(&exe.to_string_lossy()),
-        server_addr,
+        escape_desktop_arg(target_arg),
         escape_desktop_arg(&webdav_root.to_string_lossy()),
         icon_line,
     )
@@ -1211,6 +1259,7 @@ mod tests {
     fn macos_app_bundle_launch_uses_saved_config_and_ignores_psn() {
         let saved = SavedConfig {
             server_addr: "192.168.1.53:4433".parse().unwrap(),
+            relay_url: None,
             webdav_root: PathBuf::from("/Users/dev"),
             auth_token: Some("secret-123".to_string()),
             cert_fingerprint: None,
@@ -1241,6 +1290,7 @@ mod tests {
     fn saved_config_roundtrip() {
         let cfg = SavedConfig {
             server_addr: "192.168.1.53:4433".parse().unwrap(),
+            relay_url: Some("https://amber-falcon-4821.bridge.example.com".to_string()),
             webdav_root: PathBuf::from("/Users/rachidmoyse/My Projects"),
             auth_token: Some("pair-tok-42".to_string()),
             cert_fingerprint: Some("AA:BB:CC:DD".to_string()),
@@ -1270,15 +1320,42 @@ mod tests {
     }
 
     #[test]
+    fn parses_global_relay_url_in_cli_args() {
+        let action = parse_cli_args_with_context(
+            [
+                "client".to_string(),
+                "--token".to_string(),
+                "RB-1111-2222-3333".to_string(),
+                "https://amber-falcon-4821.bridge.example.com".to_string(),
+                ".".to_string(),
+            ],
+            false,
+            None,
+        )
+        .unwrap();
+        match action {
+            CliAction::Run(cfg) => {
+                assert_eq!(
+                    cfg.relay_url.as_deref(),
+                    Some("https://amber-falcon-4821.bridge.example.com")
+                );
+                assert!(!cfg.auto_discover);
+                assert_eq!(cfg.auth_token.as_deref(), Some("RB-1111-2222-3333"));
+            }
+            other => panic!("expected Run, got {:?}", other),
+        }
+    }
+
+    #[test]
     fn windows_run_command_handles_trailing_backslash() {
         let cmd = build_windows_run_command(
             Path::new(r"C:\Program Files\Remote Bridge\client.exe"),
-            "192.168.1.10:4433".parse().unwrap(),
+            "192.168.1.10:4433",
             Path::new(r"C:\"),
         );
         assert_eq!(
             cmd,
-            r#""C:\Program Files\Remote Bridge\client.exe" --daemon 192.168.1.10:4433 "C:\\""#
+            r#""C:\Program Files\Remote Bridge\client.exe" --daemon "192.168.1.10:4433" "C:\\""#
         );
     }
 
@@ -1298,12 +1375,12 @@ mod tests {
     fn linux_desktop_entry_contains_daemon_and_autostart() {
         let entry = build_linux_desktop_entry(
             Path::new("/home/user/bin/client"),
-            "192.168.1.10:4433".parse().unwrap(),
+            "192.168.1.10:4433",
             Path::new("/home/user/My Projects"),
             Some(Path::new("/home/user/.local/share/remote-bridge/icon.svg")),
         );
         assert!(entry.contains(
-            r#"Exec="/home/user/bin/client" --daemon 192.168.1.10:4433 "/home/user/My Projects""#
+            r#"Exec="/home/user/bin/client" --daemon "192.168.1.10:4433" "/home/user/My Projects""#
         ));
         assert!(entry.contains("Icon=/home/user/.local/share/remote-bridge/icon.svg"));
         assert!(entry.contains("X-GNOME-Autostart-enabled=true"));

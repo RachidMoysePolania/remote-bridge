@@ -41,6 +41,7 @@ Clients connect outbound to the server over **QUIC (`UDP :4433`)** using **Proto
 
 | Feature | Description |
 | :--- | :--- |
+| **Global Public URL (ngrok / Cloudflare Mode)** | Run the Server from **anywhere in the world** behind NAT/CGNAT with zero port forwarding. Click **Publicar** under **URL PÚBLICA GLOBAL** to connect outbound to your `relay` edge server (deployable on AWS via [infra/terraform](infra/terraform/README.md)) and instantly receive a public URL like `https://amber-falcon-4821.bridge.yourdomain.com` (or `http://<slug>.<eip>.nip.io` with zero domain cost). Inner QUIC/TLS 1.3 remains 100% end-to-end encrypted. |
 | **Runtime TLS & TOFU Pinning** | The server automatically generates and persists its own unique TLS 1.3 keypair (`server_cert.der` / `server_key.der`) on first run and displays its SHA-256 fingerprint in the sidebar. Clients pin server fingerprints automatically in `known_servers.txt` (TOFU) or enforce an explicit `--fingerprint <SHA256>`. |
 | **Client Authentication & Approval** | Persistent pairing token (`RB-XXXX-XXXX-XXXX`, with one-click **Copiar** and **Nuevo** regeneration, or `REMOTE_BRIDGE_TOKEN`). Clients with `--token` auto-approve; unknown clients appear in **Solicitudes Pendientes** with **Aprobar / Rechazar**, persistent UUID allowlist (`approved_clients.txt`), and one-click **Revocar**. Protocol v2 rejects mismatched client versions cleanly. |
 | **LAN Auto-Discovery** | The server answers UDP broadcast discovery probes on `:4434`. Run `./client auto /path/to/folder` (or omit the IP) to locate and connect to your server automatically even if DHCP changes its IP. |
@@ -66,7 +67,14 @@ remote-bridge/
 │   └── icon.png                     # 256×256 PNG icon used in server UI
 ├── protocol/
 │   ├── certs/cert.der               # Legacy fallback dev cert
-│   └── src/lib.rs                   # Protocol v2 wire messages, dirty tiles, PTY, QUIC files, SHA-256 fingerprint
+│   └── src/
+│       ├── lib.rs                   # Protocol v2 wire messages, dirty tiles, PTY, QUIC files, SHA-256 fingerprint
+│       └── relay.rs                 # Public tunnel URL parser, slug generator, virtual slot addressing
+├── relay/
+│   └── src/
+│       ├── lib.rs                   # Zero-trust HTTP-Upgrade QUIC datagram relay + browser status page + /healthz
+│       └── main.rs                  # Standalone public Relay edge binary (deployed on AWS)
+├── infra/terraform/                 # Production AWS Terraform stack (EC2 ARM64, NLB TLS :443, ACM wildcard, Route 53, or nip.io)
 ├── server/
 │   ├── build.rs                     # Embeds assets/icon.ico into server.exe (resource ID 1)
 │   ├── src/
@@ -132,12 +140,15 @@ Outputs:
 ### Running the Client
 
 ```bash
-./client [OPTIONS] [SERVER_IP:PORT | auto] [WEBDAV_FOLDER]
+./client [OPTIONS] [PUBLIC_URL | SERVER_IP:PORT | auto] [WEBDAV_FOLDER]
 ```
 
 **Examples:**
 
 ```bash
+# Connect from ANYWHERE IN THE WORLD using the Server's generated public URL (like ngrok / try.cloudflare)
+./client --token RB-XXXX-XXXX-XXXX https://amber-falcon-4821.bridge.yourdomain.com /Users/you/Projects
+
 # Auto-discover server on the LAN, auto-approve with pairing token, install run-at-login & run in background
 ./client --token RB-XXXX-XXXX-XXXX auto /Users/you/Projects
 

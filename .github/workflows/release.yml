@@ -59,8 +59,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libasound2-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxdo-dev libdbus-1-dev libpipewire-0.3-dev libclang-dev
-      - run: cargo build --release -p client
+      - run: cargo build --release -p client -p relay
       - uses: actions/upload-artifact@v4
         with:
-          name: client-linux-x64
-          path: target/release/client
+          name: client-and-relay-linux-x64
+          path: |
+            target/release/client
+            target/release/relay

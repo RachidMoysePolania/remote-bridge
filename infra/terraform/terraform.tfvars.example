@@ -1,0 +1,22 @@
+# -----------------------------------------------------------------------------
+# Option A: Custom Domain + HTTPS Wildcard (like try.cloudflare.com / ngrok)
+# Generates URLs like: https://amber-falcon-4821.bridge.yourdomain.com
+# Requires a Route 53 Hosted Zone for your domain.
+# -----------------------------------------------------------------------------
+aws_region        = "us-east-1"
+instance_type     = "t4g.micro"
+domain_name       = "bridge.yourdomain.com"
+route53_zone_id   = "Z0123456789ABCDEFGHIJ"
+relay_auth_secret = "change-me-to-a-long-random-secret"
+
+# -----------------------------------------------------------------------------
+# Option B: Zero-Domain Mode (~$3/mo EC2 + free Elastic IP + nip.io wildcard DNS)
+# Generates URLs like: http://amber-falcon-4821.54.12.34.56.nip.io
+# (Inner QUIC / TLS 1.3 tunnel is STILL 100% end-to-end encrypted!)
+# To use Option B, leave domain_name and route53_zone_id empty:
+# -----------------------------------------------------------------------------
+# aws_region        = "us-east-1"
+# instance_type     = "t4g.nano"
+# domain_name       = ""
+# route53_zone_id   = ""
+# relay_auth_secret = "change-me-to-a-long-random-secret"

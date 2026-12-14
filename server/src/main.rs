@@ -6,6 +6,7 @@ mod files;
 mod net;
 mod os;
 mod rdp;
+mod relay;
 mod state;
 mod terminal;
 mod tls;
@@ -26,7 +27,7 @@ fn main() -> Result<()> {
         .unwrap();
 
     let data_dir = auth::server_data_dir();
-    let tls_identity = tls::ServerTlsIdentity::load_or_generate(data_dir.as_deref())?;
+    let tls_identity = Arc::new(tls::ServerTlsIdentity::load_or_generate(data_dir.as_deref())?);
     let cert_fingerprint = tls_identity.fingerprint.clone();
     let server_config = tls_identity.build_quinn_config()?;
 
@@ -37,6 +38,7 @@ fn main() -> Result<()> {
     let settings_store = Arc::new(state::SettingsStore::load_or_default(data_dir));
     let ui_dirty = Arc::new(AtomicBool::new(true));
     let activity = state::ActivityLog::new(ui_dirty.clone());
+    let relay_manager = relay::RelayManager::new(ui_dirty.clone());
     let tray = os::TrayController::new();
 
     let listen_port = settings_store.get().listen_port;
@@ -64,6 +66,22 @@ fn main() -> Result<()> {
         cert_fingerprint.clone(),
         activity.clone(),
     );
+
+    let initial_settings = settings_store.get();
+    if initial_settings.auto_start_relay && !initial_settings.relay_url.trim().is_empty() {
+        let _ = relay_manager.start(
+            initial_settings.relay_url,
+            initial_settings.relay_secret,
+            tls_identity.clone(),
+            registry.clone(),
+            pending_approvals.clone(),
+            reverse_targets.clone(),
+            auth_store.clone(),
+            settings_store.clone(),
+            activity.clone(),
+            tokio_handle.clone(),
+        );
+    }
 
     let bg_registry = registry.clone();
     let bg_pending = pending_approvals.clone();
@@ -144,6 +162,8 @@ fn main() -> Result<()> {
                         auth_store,
                         settings_store,
                         activity,
+                        relay_manager,
+                        tls_identity,
                         tray_for_app,
                         cert_fingerprint,
                         listen_port,

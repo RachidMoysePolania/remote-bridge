@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["protocol", "client", "server"]
+members = ["protocol", "relay", "client", "server"]
 
 [profile.release]
 opt-level = 3
