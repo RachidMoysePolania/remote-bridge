@@ -108,7 +108,29 @@ impl Body for WebDavBody {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn enable_windows_dpi_awareness() {
+    // Ensure Windows does not virtualize GetSystemMetrics / SendInput coordinates
+    // when display scaling (125%, 150%, 200%, etc.) is active, so xcap physical
+    // monitor bounds and enigo absolute mouse coordinates match 1:1.
+    const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetProcessDpiAwarenessContext(value: isize) -> i32;
+        fn SetProcessDPIAware() -> i32;
+    }
+    unsafe {
+        if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) == 0 {
+            let _ = SetProcessDPIAware();
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn enable_windows_dpi_awareness() {}
+
 fn main() -> Result<()> {
+    enable_windows_dpi_awareness();
     let raw_args: Vec<String> = std::env::args().collect();
     let is_daemon_flag = raw_args.iter().skip(1).any(|a| a == "--daemon");
     if !is_daemon_flag {
@@ -929,10 +951,10 @@ async fn handle_remote_desktop(
                 InputEvent::MouseMove { x_norm, y_norm } => {
                     let ox = in_x.load(Ordering::Relaxed);
                     let oy = in_y.load(Ordering::Relaxed);
-                    let w = in_w.load(Ordering::Relaxed);
-                    let h = in_h.load(Ordering::Relaxed);
-                    let x = ox + (x_norm * w as f32) as i32;
-                    let y = oy + (y_norm * h as f32) as i32;
+                    let w = in_w.load(Ordering::Relaxed).max(1);
+                    let h = in_h.load(Ordering::Relaxed).max(1);
+                    let x = ox + (x_norm.clamp(0.0, 1.0) * (w - 1).max(1) as f32).round() as i32;
+                    let y = oy + (y_norm.clamp(0.0, 1.0) * (h - 1).max(1) as f32).round() as i32;
                     let _ = enigo.move_mouse(x, y, Coordinate::Abs);
                 }
                 InputEvent::MouseDown { button } => {

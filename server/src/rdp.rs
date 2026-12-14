@@ -428,6 +428,43 @@ impl RemoteDesktopWindow {
         cx.notify();
     }
 
+    fn compute_norm(&self, pos_x: Pixels, pos_y: Pixels) -> Option<(f32, f32)> {
+        let b = self.viewport_bounds.lock().ok()?;
+        if b.size.width <= px(0.0) || b.size.height <= px(0.0) {
+            return None;
+        }
+        let frame_dims = self.displayed_frame.as_ref().map(|f| (f.width, f.height));
+        let fill = self.fill_screen.lock().map(|g| *g).unwrap_or(false);
+
+        let (x_norm, y_norm) = if let Some((w, h)) = frame_dims {
+            let vp_w: f32 = b.size.width.into();
+            let vp_h: f32 = b.size.height.into();
+            let fw = w as f32;
+            let fh = h as f32;
+            let scale = if fill {
+                (vp_w / fw).max(vp_h / fh)
+            } else {
+                (vp_w / fw).min(vp_h / fh)
+            };
+            let disp_w = fw * scale;
+            let disp_h = fh * scale;
+            let off_x = (vp_w - disp_w) * 0.5;
+            let off_y = (vp_h - disp_h) * 0.5;
+            let mx: f32 = (pos_x - b.origin.x).into();
+            let my: f32 = (pos_y - b.origin.y).into();
+            (
+                ((mx - off_x) / disp_w).clamp(0.0, 1.0),
+                ((my - off_y) / disp_h).clamp(0.0, 1.0),
+            )
+        } else {
+            (
+                ((pos_x - b.origin.x) / b.size.width).clamp(0.0, 1.0),
+                ((pos_y - b.origin.y) / b.size.height).clamp(0.0, 1.0),
+            )
+        };
+        Some((x_norm, y_norm))
+    }
+
     fn toolbar_btn(
         &self,
         id: &'static str,
@@ -684,46 +721,13 @@ impl Render for RemoteDesktopWindow {
                         if view.last_mouse_send.elapsed() < Duration::from_millis(16) {
                             return;
                         }
-                        view.last_mouse_send = Instant::now();
-
-                        if let Ok(b) = view.viewport_bounds.lock() {
-                            if b.size.width > px(0.0) && b.size.height > px(0.0) {
-                                let frame_dims =
-                                    view.displayed_frame.as_ref().map(|f| (f.width, f.height));
-                                let fill = view.fill_screen.lock().map(|g| *g).unwrap_or(false);
-
-                                let (x_norm, y_norm) = if let Some((w, h)) = frame_dims {
-                                    let vp_w: f32 = b.size.width.into();
-                                    let vp_h: f32 = b.size.height.into();
-                                    let fw = w as f32;
-                                    let fh = h as f32;
-                                    let scale = if fill {
-                                        (vp_w / fw).max(vp_h / fh)
-                                    } else {
-                                        (vp_w / fw).min(vp_h / fh)
-                                    };
-                                    let disp_w = fw * scale;
-                                    let disp_h = fh * scale;
-                                    let off_x = (vp_w - disp_w) * 0.5;
-                                    let off_y = (vp_h - disp_h) * 0.5;
-                                    let mx: f32 = (ev.position.x - b.origin.x).into();
-                                    let my: f32 = (ev.position.y - b.origin.y).into();
-                                    (
-                                        ((mx - off_x) / disp_w).clamp(0.0, 1.0),
-                                        ((my - off_y) / disp_h).clamp(0.0, 1.0),
-                                    )
-                                } else {
-                                    (
-                                        ((ev.position.x - b.origin.x) / b.size.width)
-                                            .clamp(0.0, 1.0),
-                                        ((ev.position.y - b.origin.y) / b.size.height)
-                                            .clamp(0.0, 1.0),
-                                    )
-                                };
-                                let _ = view
-                                    .input_tx
-                                    .try_send(InputEvent::MouseMove { x_norm, y_norm });
-                            }
+                        if let Some((x_norm, y_norm)) =
+                            view.compute_norm(ev.position.x, ev.position.y)
+                        {
+                            view.last_mouse_send = Instant::now();
+                            let _ = view
+                                .input_tx
+                                .try_send(InputEvent::MouseMove { x_norm, y_norm });
                         }
                     }))
                     .on_scroll(cx.listener(|view, ev: &ScrollEvent, _, _| {
@@ -744,8 +748,15 @@ impl Render for RemoteDesktopWindow {
                     }))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|view, _ev: &MouseDownEvent, window, cx| {
+                        cx.listener(|view, ev: &MouseDownEvent, window, cx| {
                             window.focus(&view.focus_handle, cx);
+                            if let Some((x_norm, y_norm)) =
+                                view.compute_norm(ev.position.x, ev.position.y)
+                            {
+                                let _ = view
+                                    .input_tx
+                                    .try_send(InputEvent::MouseMove { x_norm, y_norm });
+                            }
                             let _ = view.input_tx.try_send(InputEvent::MouseDown {
                                 button: MouseBtn::Left,
                             });
@@ -761,7 +772,14 @@ impl Render for RemoteDesktopWindow {
                     )
                     .on_mouse_down(
                         MouseButton::Right,
-                        cx.listener(|view, _ev: &MouseDownEvent, _, _| {
+                        cx.listener(|view, ev: &MouseDownEvent, _, _| {
+                            if let Some((x_norm, y_norm)) =
+                                view.compute_norm(ev.position.x, ev.position.y)
+                            {
+                                let _ = view
+                                    .input_tx
+                                    .try_send(InputEvent::MouseMove { x_norm, y_norm });
+                            }
                             let _ = view.input_tx.try_send(InputEvent::MouseDown {
                                 button: MouseBtn::Right,
                             });
@@ -777,7 +795,14 @@ impl Render for RemoteDesktopWindow {
                     )
                     .on_mouse_down(
                         MouseButton::Middle,
-                        cx.listener(|view, _ev: &MouseDownEvent, _, _| {
+                        cx.listener(|view, ev: &MouseDownEvent, _, _| {
+                            if let Some((x_norm, y_norm)) =
+                                view.compute_norm(ev.position.x, ev.position.y)
+                            {
+                                let _ = view
+                                    .input_tx
+                                    .try_send(InputEvent::MouseMove { x_norm, y_norm });
+                            }
                             let _ = view.input_tx.try_send(InputEvent::MouseDown {
                                 button: MouseBtn::Middle,
                             });
