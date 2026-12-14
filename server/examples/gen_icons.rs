@@ -109,11 +109,11 @@ fn main() -> Result<()> {
     let ios_icon = render_svg_png(&tree, 1024, Some(ios_bg))?;
     write_asset("mobile/ios/AppIcon.png", &ios_icon)?;
     write_asset(
-        "mobile/ios/Sources/RemoteBridgeMobile/Assets.xcassets/AppIcon.appiconset/AppIcon.png",
+        "mobile/ios/Assets.xcassets/AppIcon.appiconset/AppIcon.png",
         &ios_icon,
     )?;
     write_asset(
-        "mobile/ios/Sources/RemoteBridgeMobile/Assets.xcassets/Contents.json",
+        "mobile/ios/Assets.xcassets/Contents.json",
         br#"{
   "info" : {
     "author" : "xcode",
@@ -123,7 +123,7 @@ fn main() -> Result<()> {
 "#,
     )?;
     write_asset(
-        "mobile/ios/Sources/RemoteBridgeMobile/Assets.xcassets/AppIcon.appiconset/Contents.json",
+        "mobile/ios/Assets.xcassets/AppIcon.appiconset/Contents.json",
         br#"{
   "images" : [
     {
