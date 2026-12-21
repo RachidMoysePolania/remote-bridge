@@ -133,7 +133,17 @@ Outputs:
 ./target/release/server
 ```
 
-- Automatically generates a unique runtime TLS 1.3 certificate and pairing token stored in the OS app-data folder (`%LOCALAPPDATA%\RemoteBridge\` on Windows).
+Linux release archive (`remote-bridge-server-linux-x64.tar.gz`):
+
+```bash
+tar -xzf remote-bridge-server-linux-x64.tar.gz
+chmod +x server
+./server
+```
+
+Run it from a graphical Wayland or X11 session. The server is a desktop window; it has no `--help` flag. On Arch / CachyOS, install the runtime library `alsa-lib` if `./server` reports that `libasound.so.2` is missing.
+
+- Automatically generates a unique runtime TLS 1.3 certificate and pairing token stored in the OS app-data folder (`%LOCALAPPDATA%\RemoteBridge\` on Windows, `~/.local/share/remote-bridge/` on Linux).
 - Listens on **`0.0.0.0:4433` (UDP)** for QUIC clients and **`0.0.0.0:4434` (UDP)** for LAN auto-discovery.
 - Closing the window minimizes to the Windows System Tray when **Bandeja** is active; use **Salir** (in the sidebar or tray right-click menu) to shut down cleanly.
 

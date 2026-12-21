@@ -129,7 +129,9 @@ jobs:
 
   build-linux:
     name: Linux x64 (Server, Client & Relay)
-    runs-on: ubuntu-latest
+    # Pin glibc so the published Linux binaries still start on Ubuntu 24.04 and similar distros.
+    # ubuntu-latest is Ubuntu 26.04 and links against GLIBC_2.43.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
