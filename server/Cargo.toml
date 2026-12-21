@@ -23,7 +23,8 @@ nokhwa = { version = "0.10", features = ["input-native"] }
 cpal = "0.15"
 raw-window-handle = "0.6"
 gpui = { git = "https://github.com/zed-industries/zed", features = ["font-kit"] }
-gpui_platform = { git = "https://github.com/zed-industries/zed", features = ["font-kit"] }
+# Linux windows need the Wayland and X11 backends. gpui_platform does not enable them by default.
+gpui_platform = { git = "https://github.com/zed-industries/zed", features = ["font-kit", "wayland", "x11"] }
 
 [dev-dependencies]
 dav-server = "0.7"
