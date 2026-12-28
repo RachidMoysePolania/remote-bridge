@@ -6,6 +6,8 @@ import org.json.JSONObject
 data class MobileStatus(
     val clientConnected: Boolean = false,
     val controllerConnected: Boolean = false,
+    val awaitingApproval: Boolean = false,
+    val connectionLost: Boolean = false,
     val target: String = "",
     val fingerprint: String? = null,
     val lastError: String? = null,
@@ -150,6 +152,8 @@ object NativeBridge {
         return MobileStatus(
             clientConnected = data.optBoolean("client_connected", false),
             controllerConnected = data.optBoolean("controller_connected", false),
+            awaitingApproval = data.optBoolean("awaiting_approval", false),
+            connectionLost = data.optBoolean("connection_lost", false),
             target = data.optString("target", ""),
             fingerprint = data.optString("fingerprint").takeIf { it.isNotEmpty() && !data.isNull("fingerprint") },
             lastError = data.optString("last_error").takeIf { it.isNotEmpty() && !data.isNull("last_error") },

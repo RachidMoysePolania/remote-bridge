@@ -343,10 +343,11 @@ private fun ConnectScreen(vm: BridgeViewModel) {
             }
             OutlinedButton(
                 onClick = { vm.disconnect() },
-                enabled = vm.status.clientConnected || vm.status.controllerConnected,
+                enabled = vm.status.clientConnected || vm.status.controllerConnected ||
+                    vm.status.awaitingApproval,
                 modifier = Modifier.weight(1f),
             ) {
-                Text("Disconnect")
+                Text(if (vm.status.awaitingApproval) "Cancel" else "Disconnect")
             }
         }
 

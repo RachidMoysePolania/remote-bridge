@@ -172,11 +172,11 @@ private struct ConnectTabView: View {
 
                         Spacer()
 
-                        Button("Disconnect", role: .destructive) {
+                        Button(vm.status.awaiting_approval ? "Cancel" : "Disconnect", role: .destructive) {
                             vm.disconnect()
                         }
                         .buttonStyle(.bordered)
-                        .disabled(!vm.status.client_connected && !vm.status.controller_connected)
+                        .disabled(!vm.status.client_connected && !vm.status.controller_connected && !vm.status.awaiting_approval)
                     }
                 }
 

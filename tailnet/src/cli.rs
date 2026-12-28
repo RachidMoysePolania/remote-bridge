@@ -1,7 +1,7 @@
 use std::{
     collections::HashSet,
     io::Read,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
     time::{Duration, Instant},
@@ -42,6 +42,16 @@ pub fn installed() -> Vec<PathBuf> {
         }
     }
     found
+}
+
+/// The app also installs `/usr/local/bin/tailscale`, a link or a short script that runs its own CLI.
+pub fn belongs_to_mac_app(binary: &Path) -> bool {
+    const BUNDLE: &str = "Tailscale.app/";
+    const LONGEST_SCRIPT: u64 = 4096;
+    let path = binary.canonicalize().unwrap_or_else(|_| binary.into());
+    path.to_string_lossy().contains(BUNDLE)
+        || (std::fs::metadata(&path).is_ok_and(|file| file.len() < LONGEST_SCRIPT)
+            && std::fs::read_to_string(&path).is_ok_and(|script| script.contains(BUNDLE)))
 }
 
 pub fn status_json(binary: &PathBuf) -> Option<String> {
@@ -122,6 +132,26 @@ mod tests {
             None
         );
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn the_mac_apps_cli_is_recognised_directly_by_link_and_by_script() {
+        let dir = std::env::temp_dir().join(format!("tailnet-app-{}", std::process::id()));
+        let app = dir.join("Tailscale.app/Contents/MacOS");
+        std::fs::create_dir_all(&app).unwrap();
+        let (cli, link, script, homebrew) = (
+            app.join("Tailscale"),
+            dir.join("link"),
+            dir.join("script"),
+            dir.join("homebrew"),
+        );
+        std::fs::write(&cli, "").unwrap();
+        std::os::unix::fs::symlink(&cli, &link).unwrap();
+        std::fs::write(&script, format!("#!/bin/sh\n{} \"$@\"\n", cli.display())).unwrap();
+        std::fs::write(&homebrew, "#!/bin/sh\n").unwrap();
+        let found = [&cli, &link, &script, &homebrew].map(|path| belongs_to_mac_app(path));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(found, [true, true, true, false]);
     }
 
     #[test]

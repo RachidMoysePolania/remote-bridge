@@ -114,6 +114,11 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
                 val accEnabled = RemoteControlAccessibilityService.isEnabled
                 val capActive = ScreenCaptureService.isCapturing
                 withContext(Dispatchers.Main) {
+                    if (isBusy && st.awaitingApproval) {
+                        bannerMessage = "Waiting for approval on the server. Approve this device there, or cancel and check the token."
+                    } else if (st.connectionLost && !status.connectionLost) {
+                        bannerMessage = "Lost the connection to the server. Tap Connect to try again."
+                    }
                     status = st
                     isAccessibilityEnabled = accEnabled
                     isScreenSharing = capActive

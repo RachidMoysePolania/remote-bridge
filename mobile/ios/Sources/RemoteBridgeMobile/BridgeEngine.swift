@@ -157,6 +157,11 @@ final class BridgeViewModel: ObservableObject {
                     if let json = Self.takeCString(rb_status_json(ptr)),
                        let env = try? JSONDecoder().decode(FfiEnvelope<MobileStatus>.self, from: Data(json.utf8)),
                        let st = env.data {
+                        if self.isBusy && st.awaiting_approval {
+                            self.bannerMessage = "Waiting for approval on the server. Approve this device there, or cancel and check the token."
+                        } else if st.connection_lost && !self.status.connection_lost {
+                            self.bannerMessage = "Lost the connection to the server. Tap Connect to try again."
+                        }
                         self.status = st
                     }
 

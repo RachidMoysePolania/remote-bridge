@@ -18,11 +18,14 @@ use std::{
 
 /// Runs the Tailscale CLI, so call it from a blocking context.
 pub fn snapshot() -> Snapshot {
-    let binaries = cli::installed();
-    if binaries.is_empty() {
+    let installed = cli::installed();
+    if installed.is_empty() {
         return Snapshot::without_cli(interface::tailscale_ipv4());
     }
-    first_running(binaries, |binary| {
+    let (mac_app, others) = installed
+        .into_iter()
+        .partition(|binary| cfg!(target_os = "macos") && cli::belongs_to_mac_app(binary));
+    ask(others, mac_app, interface::may_be_active, |binary| {
         cli::status_json(binary).and_then(|raw| parse_status(&raw))
     })
     .unwrap_or_else(|| match interface::tailscale_ipv4() {
@@ -34,7 +37,25 @@ pub fn snapshot() -> Snapshot {
     })
 }
 
-/// Asks every installed CLI at once. A Mac can have the app and Homebrew's Tailscale together, and
+/// Asks the Mac app's CLI only when the app can be the one that is connected. While the app is closed
+/// its CLI hangs, and each call makes macOS ask to add a VPN if the user never approved it.
+///
+/// A connected app always has a Tailscale address, and an app without approval cannot have one.
+fn ask(
+    others: Vec<PathBuf>,
+    mac_app: Vec<PathBuf>,
+    has_tailscale_address: impl FnOnce() -> bool,
+    query: impl Fn(&PathBuf) -> Option<Snapshot> + Clone + Send + 'static,
+) -> Option<Snapshot> {
+    let found = first_running(others, query.clone());
+    let running = matches!(&found, Some(found) if matches!(found.status, Status::Running { .. }));
+    if running || mac_app.is_empty() || !has_tailscale_address() {
+        return found;
+    }
+    first_running(mac_app, query)
+}
+
+/// Asks every one of these CLIs at once. A Mac can have the app and Homebrew's Tailscale together, and
 /// the CLI of the one that is not running hangs until its timeout. If none is running, the first one
 /// installed that answered describes the state.
 fn first_running(
@@ -83,7 +104,67 @@ pub(crate) fn is_shared_range(ip: Ipv4Addr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
+    use std::{
+        sync::{Arc, Mutex},
+        time::{Duration, Instant},
+    };
+
+    const RUNNING: Option<Status> = Some(Status::Running {
+        ipv4: Ipv4Addr::new(100, 64, 0, 2),
+        dns_name: None,
+    });
+
+    /// What a Mac reports, and whether the app's CLI was run. `None` stands for a CLI that hangs.
+    fn on_a_mac(
+        homebrew: Option<Option<Status>>,
+        app: Option<Status>,
+        has_tailscale_address: bool,
+    ) -> (Option<Status>, bool) {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = asked.clone();
+        let others = homebrew.iter().map(|_| "homebrew".into()).collect();
+        let found = ask(
+            others,
+            vec!["app".into()],
+            || has_tailscale_address,
+            move |binary| {
+                log.lock().unwrap().push(binary.clone());
+                let status = if binary.ends_with("app") {
+                    app.clone()
+                } else {
+                    homebrew.clone().flatten()
+                };
+                status.map(|status| Snapshot {
+                    status,
+                    peers: Vec::new(),
+                })
+            },
+        );
+        let asked = asked.lock().unwrap().contains(&PathBuf::from("app"));
+        (found.map(|found| found.status), asked)
+    }
+
+    #[test]
+    fn a_connected_mac_app_is_found_with_or_without_homebrew() {
+        for homebrew in [
+            None,
+            Some(None),
+            Some(Some(Status::Off)),
+            Some(Some(Status::NeedsLogin)),
+        ] {
+            assert_eq!(on_a_mac(homebrew, RUNNING, true), (RUNNING, true));
+        }
+    }
+
+    #[test]
+    fn a_closed_mac_app_is_never_asked() {
+        assert_eq!(on_a_mac(None, None, false), (None, false));
+        assert_eq!(on_a_mac(Some(None), None, false), (None, false));
+        let off = Some(Status::Off);
+        assert_eq!(on_a_mac(Some(off.clone()), None, false), (off, false));
+        // Homebrew's Tailscale is the one that owns the address.
+        assert_eq!(on_a_mac(Some(RUNNING), None, true), (RUNNING, false));
+    }
 
     #[test]
     fn a_hanging_cli_does_not_hide_the_one_that_is_running() {

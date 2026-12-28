@@ -15,6 +15,12 @@ pub fn is_active() -> bool {
     )
 }
 
+/// Never misses a connected Tailscale, but a carrier network can look the same.
+pub fn may_be_active() -> bool {
+    let shared_v4 = matches!(source_for(TAILSCALE_V4), Some(IpAddr::V4(ip)) if is_shared_range(ip));
+    shared_v4 || is_active()
+}
+
 pub fn tailscale_ipv4() -> Option<Ipv4Addr> {
     match source_for(TAILSCALE_V4)? {
         IpAddr::V4(ip) if is_shared_range(ip) && is_active() => Some(ip),
