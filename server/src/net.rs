@@ -2,11 +2,11 @@ use crate::{
     auth::AuthStore,
     os::unmount_webdav_os,
     state::{
-        format_bytes, hash_str, ActivityLevel, ActivityLog, ClientRegistry, ClientSession,
-        ClipboardSyncHandle, ListenerState, ListenerStatus, PeerBridgeEntry, PeerBridgeManager,
-        PendingApproval, PendingRegistry, ReverseTarget, ReverseTargetMap, SettingsStore,
-        MAX_AUDIO_PACKET_BYTES, MAX_CLIPBOARD_BYTES, MAX_FILE_LIST_BYTES, MAX_TELEMETRY_BYTES,
-        MAX_UPLOAD_ACK_BYTES, UPLOAD_CHUNK_SIZE,
+        format_bytes, hash_str, session_on, ActivityLevel, ActivityLog, ClientRegistry,
+        ClientSession, ClipboardSyncHandle, ListenerState, ListenerStatus, PeerBridgeEntry,
+        PeerBridgeManager, PendingApproval, PendingRegistry, ReverseTarget, ReverseTargetMap,
+        SettingsStore, MAX_AUDIO_PACKET_BYTES, MAX_CLIPBOARD_BYTES, MAX_FILE_LIST_BYTES,
+        MAX_TELEMETRY_BYTES, MAX_UPLOAD_ACK_BYTES, UPLOAD_CHUNK_SIZE,
     },
 };
 use anyhow::Result;
@@ -129,6 +129,33 @@ pub async fn start_lan_discovery_beacon(
     true
 }
 
+fn release_session(session: ClientSession, reverse_targets: &ReverseTargetMap) {
+    if let Some(stop_tx) = session.socks_shutdown {
+        let _ = stop_tx.send(true);
+    }
+    if let Some(stop_tx) = session.cam_shutdown {
+        let _ = stop_tx.send(true);
+    }
+    if let Some(stop_tx) = session.mic_shutdown {
+        let _ = stop_tx.send(true);
+    }
+    if let Some(clip) = session.clipboard_sync {
+        let _ = clip.shutdown_tx.send(true);
+    }
+    for fwd in session.port_forwards {
+        let _ = fwd.shutdown_tx.send(true);
+    }
+    for rfwd in session.reverse_forwards {
+        reverse_targets.remove(&rfwd.id);
+        let _ = rfwd.shutdown_tx.send(true);
+    }
+    if let Some(target) = session.mounted_target {
+        tokio::task::spawn_blocking(move || {
+            let _ = unmount_webdav_os(&target);
+        });
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_client_session(
     conn: Connection,
@@ -219,7 +246,8 @@ pub async fn handle_client_session(
             _ = tokio::time::sleep(Duration::from_secs(300)) => false,
         };
 
-        pending_approvals.remove(&client_id);
+        // A newer connection from the same client may have replaced this request.
+        pending_approvals.remove_if(&client_id, |_, pending| pending.decision_tx.is_closed());
         ui_dirty.store(true, Ordering::Release);
 
         if !approved {
@@ -259,7 +287,9 @@ pub async fn handle_client_session(
         (None, None)
     };
 
-    registry.insert(
+    // A client that restarts or changes network registers again before its old connection
+    // times out.
+    let replaced = registry.insert(
         client_id,
         ClientSession {
             info: client_info,
@@ -278,6 +308,10 @@ pub async fn handle_client_session(
             clipboard_sync: None,
         },
     );
+    if let Some(old) = replaced {
+        release_session(old, &reverse_targets);
+        peer_bridges.stop_for_client(client_id);
+    }
     activity.push(
         ActivityLevel::Success,
         format!("Cliente conectado: {} ({})", hostname, conn.remote_address()),
@@ -293,7 +327,7 @@ pub async fn handle_client_session(
             client_id,
             ui_dirty.clone(),
         );
-        if let Some(mut entry) = registry.get_mut(&client_id) {
+        if let Some(mut entry) = session_on(&registry, client_id, &conn) {
             entry.clipboard_sync = Some(clip_handle);
         }
     }
@@ -307,7 +341,7 @@ pub async fn handle_client_session(
     let rtt_task = tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(2)).await;
-            if let Some(mut entry) = reg_rtt.get_mut(&client_id) {
+            if let Some(mut entry) = session_on(&reg_rtt, client_id, &conn_rtt) {
                 let new_rtt = conn_rtt.rtt().as_millis();
                 if entry.rtt_ms != new_rtt {
                     entry.rtt_ms = new_rtt;
@@ -462,37 +496,17 @@ pub async fn handle_client_session(
     reverse_accept_task.abort();
     dav_task.abort();
 
-    if let Some((_, session)) = registry.remove(&client_id) {
-        if let Some(stop_tx) = session.socks_shutdown {
-            let _ = stop_tx.send(true);
-        }
-        if let Some(stop_tx) = session.cam_shutdown {
-            let _ = stop_tx.send(true);
-        }
-        if let Some(stop_tx) = session.mic_shutdown {
-            let _ = stop_tx.send(true);
-        }
-        if let Some(clip) = session.clipboard_sync {
-            let _ = clip.shutdown_tx.send(true);
-        }
-        for fwd in session.port_forwards {
-            let _ = fwd.shutdown_tx.send(true);
-        }
-        for rfwd in session.reverse_forwards {
-            reverse_targets.remove(&rfwd.id);
-            let _ = rfwd.shutdown_tx.send(true);
-        }
-        if let Some(target) = session.mounted_target {
-            tokio::task::spawn_blocking(move || {
-                let _ = unmount_webdav_os(&target);
-            });
-        }
+    let removed = registry.remove_if(&client_id, |_, session| {
+        session.conn.stable_id() == conn.stable_id()
+    });
+    if let Some((_, session)) = removed {
+        release_session(session, &reverse_targets);
+        peer_bridges.stop_for_client(client_id);
+        activity.push(
+            ActivityLevel::Info,
+            format!("Cliente desconectado: {}", hostname),
+        );
     }
-    peer_bridges.stop_for_client(client_id);
-    activity.push(
-        ActivityLevel::Info,
-        format!("Cliente desconectado: {}", hostname),
-    );
     ui_dirty.store(true, Ordering::Release);
 
     Ok(())
@@ -916,7 +930,7 @@ async fn stream_client_telemetry(
             break;
         }
         if let Ok(telemetry) = bincode::deserialize::<SystemTelemetry>(&buf) {
-            if let Some(mut entry) = registry.get_mut(&client_id) {
+            if let Some(mut entry) = session_on(&registry, client_id, &conn) {
                 entry.telemetry = Some(telemetry);
                 ui_dirty.store(true, Ordering::Release);
             } else {
@@ -1386,7 +1400,7 @@ pub fn start_clipboard_sync(
 
     tokio_handle.spawn(async move {
         let Ok((mut send, mut recv)) = conn.open_bi().await else {
-            if let Some(mut entry) = registry.get_mut(&client_id) {
+            if let Some(mut entry) = session_on(&registry, client_id, &conn) {
                 entry.clipboard_sync = None;
             }
             ui_dirty.store(true, Ordering::Release);
@@ -1399,7 +1413,7 @@ pub fn start_clipboard_sync(
         {
             let _ = send.reset(0u32.into());
             let _ = recv.stop(0u32.into());
-            if let Some(mut entry) = registry.get_mut(&client_id) {
+            if let Some(mut entry) = session_on(&registry, client_id, &conn) {
                 entry.clipboard_sync = None;
             }
             ui_dirty.store(true, Ordering::Release);
@@ -1477,7 +1491,7 @@ pub fn start_clipboard_sync(
         });
 
         let _ = tokio::join!(rx_task, tx_task);
-        if let Some(mut entry) = registry.get_mut(&client_id) {
+        if let Some(mut entry) = session_on(&registry, client_id, &conn) {
             entry.clipboard_sync = None;
         }
         ui_dirty.store(true, Ordering::Release);
@@ -2541,6 +2555,145 @@ mod mesh_tests {
         peer_bridges.stop(socks_bridge.id);
         assert!(peer_bridges.list_summaries().is_empty());
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_old_connection_does_not_remove_the_session_that_replaced_it() -> Result<()> {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let tmp = tempfile::TempDir::new()?;
+        let tls_id = ServerTlsIdentity::load_or_generate(Some(tmp.path()))?;
+        let ep = Endpoint::server(tls_id.build_quinn_config()?, "127.0.0.1:0".parse()?)?;
+        let addr = ep.local_addr()?;
+        let registry: ClientRegistry = Arc::new(DashMap::new());
+        let pending: PendingRegistry = Arc::new(DashMap::new());
+        let auth_store = Arc::new(AuthStore::load_or_init());
+        let token = auth_store.token();
+        let dirty = Arc::new(AtomicBool::new(false));
+        let activity = ActivityLog::new(dirty.clone());
+        let settings = Arc::new(SettingsStore::load_or_default(Some(
+            tmp.path().to_path_buf(),
+        )));
+        settings.update(|s| s.auto_start_clipboard = true);
+        let peer_bridges = PeerBridgeManager::new();
+
+        let (reg, pend, bridges) = (registry.clone(), pending.clone(), peer_bridges.clone());
+        tokio::spawn(async move {
+            while let Some(incoming) = ep.accept().await {
+                let Ok(conn) = incoming.await else { continue };
+                tokio::spawn(handle_client_session(
+                    conn,
+                    reg.clone(),
+                    pend.clone(),
+                    Arc::new(DashMap::new()),
+                    bridges.clone(),
+                    auth_store.clone(),
+                    settings.clone(),
+                    activity.clone(),
+                    dirty.clone(),
+                    tokio::runtime::Handle::current(),
+                ));
+            }
+        });
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(tls_id.cert_der.clone().into())?;
+        let mut endpoint = Endpoint::client("127.0.0.1:0".parse()?)?;
+        endpoint.set_default_client_config(quinn::ClientConfig::with_root_certificates(Arc::new(
+            roots,
+        ))?);
+        let register = |id: Uuid, token: String| {
+            let endpoint = endpoint.clone();
+            async move {
+                let conn = endpoint.connect(addr, "localhost")?.await?;
+                let (mut send, recv) = conn.open_bi().await?;
+                let message = ControlMessage::RegisterV2 {
+                    protocol_version: PROTOCOL_VERSION,
+                    info: ClientInfo {
+                        id,
+                        hostname: "macbook-air".into(),
+                        os: "macos".into(),
+                    },
+                    token: Some(token),
+                };
+                send.write_all(&bincode::serialize(&message)?).await?;
+                send.finish()?;
+                Ok::<_, anyhow::Error>((conn, recv))
+            }
+        };
+        let add_bridge = |client: Uuid| {
+            let bridge = peer_bridges.alloc_id();
+            peer_bridges.entries.insert(
+                bridge,
+                PeerBridgeEntry {
+                    id: bridge,
+                    listen_client_id: client,
+                    listen_hostname: "macbook-air".into(),
+                    listen_port: 1080,
+                    target_client_id: Uuid::new_v4(),
+                    target_hostname: "desktop".into(),
+                    kind: PeerBridgeKind::Socks5Proxy,
+                    shutdown_tx: watch::channel(false).0,
+                },
+            );
+            bridge
+        };
+        let clipboard_on = |id: &Uuid| registry.get(id).is_some_and(|s| s.clipboard_sync.is_some());
+        let settle = || tokio::time::sleep(Duration::from_millis(300));
+
+        let id = Uuid::new_v4();
+        let (first, mut reply) = register(id, token.clone()).await?;
+        reply.read_to_end(4096).await?;
+        settle().await;
+        assert!(clipboard_on(&id));
+        let old_bridge = add_bridge(id);
+        let (second, mut reply) = register(id, token).await?;
+        reply.read_to_end(4096).await?;
+        settle().await;
+        assert!(
+            !peer_bridges.entries.contains_key(&old_bridge),
+            "a dead bridge stayed listed"
+        );
+        assert!(
+            clipboard_on(&id),
+            "the old session turned off the new one's clipboard"
+        );
+        let new_bridge = add_bridge(id);
+        first.close(0u32.into(), b"");
+        settle().await;
+        assert!(registry.contains_key(&id), "the new session was removed");
+        assert!(
+            clipboard_on(&id),
+            "the old connection turned off the new session's clipboard"
+        );
+        assert!(
+            peer_bridges.entries.contains_key(&new_bridge),
+            "the new bridge was stopped"
+        );
+        second.close(0u32.into(), b"");
+        settle().await;
+        assert!(
+            !registry.contains_key(&id),
+            "a closed session stayed listed"
+        );
+        assert!(
+            !peer_bridges.entries.contains_key(&new_bridge),
+            "a dead bridge stayed listed"
+        );
+
+        let id = Uuid::new_v4();
+        let (first, _reply) = register(id, "wrong".into()).await?;
+        settle().await;
+        let (second, _reply) = register(id, "wrong".into()).await?;
+        settle().await;
+        assert!(pending.contains_key(&id), "the new request was removed");
+        first.close(0u32.into(), b"");
+        second.close(0u32.into(), b"");
+        settle().await;
+        assert!(
+            !pending.contains_key(&id),
+            "an abandoned request stayed listed"
+        );
         Ok(())
     }
 

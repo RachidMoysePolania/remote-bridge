@@ -1,7 +1,8 @@
 use std::{
+    collections::HashSet,
     io::Read,
     path::PathBuf,
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -20,22 +21,27 @@ const KNOWN_PATHS: &[&str] = &[
 const KNOWN_PATHS: &[&str] = &["/usr/bin/tailscale", "/usr/local/bin/tailscale"];
 
 /// Known locations come first because apps started from the desktop get a minimal `PATH`.
-pub fn find() -> Option<PathBuf> {
+pub fn installed() -> Vec<PathBuf> {
     let name = if cfg!(windows) {
         "tailscale.exe"
     } else {
         "tailscale"
     };
     let on_path = std::env::var_os("PATH").unwrap_or_default();
-    KNOWN_PATHS
-        .iter()
-        .map(PathBuf::from)
-        .chain(
-            std::env::split_paths(&on_path)
-                .filter(|dir| dir.is_absolute())
-                .map(|dir| dir.join(name)),
-        )
-        .find(|path| path.is_file())
+    let mut found = Vec::new();
+    let mut seen = HashSet::new();
+    let candidates = KNOWN_PATHS.iter().map(PathBuf::from).chain(
+        std::env::split_paths(&on_path)
+            .filter(|dir| dir.is_absolute())
+            .map(|dir| dir.join(name)),
+    );
+    for path in candidates {
+        // Resolved only to skip duplicates: some builds pick their behaviour from the link's name.
+        if path.is_file() && seen.insert(path.canonicalize().unwrap_or_else(|_| path.clone())) {
+            found.push(path);
+        }
+    }
+    found
 }
 
 pub fn status_json(binary: &PathBuf) -> Option<String> {
@@ -55,6 +61,8 @@ fn run(mut command: Command, timeout: Duration) -> Option<String> {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -73,10 +81,21 @@ fn run(mut command: Command, timeout: Duration) -> Option<String> {
     }
     let finished = reader.is_finished();
     if !finished {
-        let _ = child.kill();
+        kill(&mut child);
     }
     let _ = child.wait();
     finished.then(|| reader.join().ok().flatten()).flatten()
+}
+
+/// Also ends what the command started. On a Mac `/usr/local/bin/tailscale` can be a script that runs
+/// the app's CLI, which would otherwise stay hung.
+fn kill(child: &mut Child) {
+    #[cfg(unix)]
+    // SAFETY: the child is not reaped yet, so its process group still belongs to it.
+    unsafe {
+        libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+    }
+    let _ = child.kill();
 }
 
 #[cfg(all(test, unix))]
@@ -103,5 +122,24 @@ mod tests {
             None
         );
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_hung_command_takes_its_children_with_it() {
+        let pid_file = std::env::temp_dir().join(format!("tailnet-child-{}", std::process::id()));
+        let script = format!("sleep 30 & echo $! > '{}'; wait", pid_file.display());
+        assert_eq!(run(shell(&script), Duration::from_millis(500)), None);
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        let _ = std::fs::remove_file(&pid_file);
+        thread::sleep(Duration::from_millis(200));
+        let state = Command::new("ps")
+            .args(["-o", "stat=", "-p", pid.trim()])
+            .output()
+            .unwrap();
+        let state = String::from_utf8_lossy(&state.stdout).trim().to_string();
+        assert!(
+            state.is_empty() || state.starts_with('Z'),
+            "still running: {state}"
+        );
     }
 }
