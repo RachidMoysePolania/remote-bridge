@@ -18,6 +18,7 @@ use crate::{
         ClipboardSyncHandle, PeerBridgeManager, PendingRegistry, PortForwardEntry,
         ReverseForwardEntry, ReverseTargetMap, SettingsStore, MAX_CLIPBOARD_BYTES,
     },
+    tailnet_card::{self, AddressWatch},
     terminal::RemoteTerminalWindow,
     tls::ServerTlsIdentity,
 };
@@ -130,6 +131,7 @@ pub struct DashboardView {
     cert_fingerprint: String,
     listen_port: u16,
     ui_dirty: Arc<AtomicBool>,
+    addresses: AddressWatch,
     selected_client: Option<Uuid>,
     peer_target_client: Option<Uuid>,
     tokio_handle: tokio::runtime::Handle,
@@ -269,6 +271,7 @@ impl DashboardView {
         })
         .detach();
 
+        let addresses = AddressWatch::start(&tokio_handle, ui_dirty.clone());
         let focus_handle = cx.focus_handle();
         let initial_relay_url = settings_store.get().relay_url;
 
@@ -286,6 +289,7 @@ impl DashboardView {
             cert_fingerprint,
             listen_port,
             ui_dirty,
+            addresses,
             selected_client: None,
             peer_target_client: None,
             tokio_handle,
@@ -1187,7 +1191,7 @@ impl DashboardView {
         }
     }
 
-    fn copy_text(&mut self, tag: &'static str, text: String, cx: &mut Context<Self>) {
+    pub(crate) fn copy_text(&mut self, tag: &'static str, text: String, cx: &mut Context<Self>) {
         cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
         self.copied_tag = Some(tag);
         self.status_banner = format!("Copiado al portapapeles: {}", text).into();
@@ -1377,6 +1381,12 @@ impl DashboardView {
                             ),
                     ),
             )
+            .child(tailnet_card::render(
+                &self.addresses,
+                self.listen_port,
+                self.copied_tag,
+                cx,
+            ))
             .child(
                 div()
                     .px_3()
@@ -2551,7 +2561,7 @@ impl DashboardView {
                             div()
                                 .text_xs()
                                 .text_color(rgb(0xa1a1aa))
-                                .child("Selecciona un cliente en el panel izquierdo o inicia el cliente con `auto` para descubrir este servidor automáticamente en tu LAN."),
+                                .child("Selecciona un cliente en el panel izquierdo o inicia el cliente con `auto` para descubrir este servidor automáticamente por Tailscale o en tu LAN."),
                         ),
                 ),
         };
