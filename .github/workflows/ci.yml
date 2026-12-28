@@ -31,7 +31,7 @@ jobs:
             libxcb-randr0-dev libxdo-dev libxtst-dev libxrandr-dev libdbus-1-dev \
             libpipewire-0.3-dev libspa-0.2-dev libgbm-dev libdrm-dev \
             libegl1-mesa-dev libgl1-mesa-dev libwayland-dev libclang-dev clang pkg-config cmake nasm
-      - run: cargo test -p protocol -p relay -p mobile-core -p client
+      - run: cargo test -p protocol -p dialer -p tailnet -p relay -p mobile-core -p client
 
   test-server-windows:
     name: Test server (Windows)
