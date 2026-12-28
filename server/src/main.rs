@@ -11,6 +11,7 @@ mod os;
 mod rdp;
 mod relay;
 mod state;
+mod tailnet_card;
 mod terminal;
 mod tls;
 

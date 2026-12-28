@@ -432,3 +432,125 @@ fn mobile_client_and_controller_e2e_roundtrip() {
     engine.disconnect();
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn token_stays_on_the_phone_when_the_certificate_does_not_match() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (ep, addr, fp) = rt.block_on(async { make_test_server_endpoint() });
+    let streams_opened = rt.spawn(async move {
+        let mut opened = 0;
+        while let Some(incoming) = ep.accept().await {
+            if let Ok(conn) = incoming.await {
+                opened += usize::from(conn.accept_bi().await.is_ok());
+                break;
+            }
+        }
+        opened
+    });
+
+    let tmp = std::env::temp_dir().join(format!("rb_mobile_pin_{}", Uuid::new_v4()));
+    let engine = MobileBridgeEngine::new(
+        tmp.join("data"),
+        tmp.join("shared"),
+        "Pixel".to_string(),
+        "android".to_string(),
+    )
+    .unwrap();
+    let by_name = format!("localhost:{}", addr.port());
+    let wrong = "AA:".repeat(31) + "AA";
+    let error = engine
+        .connect(&by_name, Some("secret"), Some(&wrong), false, false, true)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains(&fp) && error.contains("token was not sent"), "{error}");
+    assert!(!engine.status().controller_connected);
+
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!streams_opened.is_finished(), "the refused server saw a connection");
+    let _ = std::fs::remove_dir_all(tmp);
+}
+
+fn make_engine(name: &str) -> (Arc<MobileBridgeEngine>, std::path::PathBuf) {
+    let tmp = std::env::temp_dir().join(format!("rb_mobile_{name}_{}", Uuid::new_v4()));
+    let engine = MobileBridgeEngine::new(
+        tmp.join("data"),
+        tmp.join("shared"),
+        "Pixel".to_string(),
+        "android".to_string(),
+    )
+    .unwrap();
+    (Arc::new(engine), tmp)
+}
+
+fn wait_until(what: &str, done: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(std::time::Instant::now() < deadline, "timed out waiting until {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_stopped_server_ends_the_session_in_every_mode() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    for (client, controller) in [(true, false), (false, true), (true, true)] {
+        let (ep, addr, fp) = rt.block_on(async { make_test_server_endpoint() });
+        let server = ep.clone();
+        rt.spawn(async move {
+            while let Some(incoming) = server.accept().await {
+                let conn = incoming.await.unwrap();
+                let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+                recv.read_to_end(4096).await.unwrap();
+                let ok = ControlMessage::Registered { assigned_session: 1 };
+                send.write_all(&bincode::serialize(&ok).unwrap()).await.unwrap();
+                send.finish().unwrap();
+                tokio::spawn(async move { conn.closed().await });
+            }
+        });
+
+        let (engine, tmp) = make_engine("lost");
+        engine
+            .connect(&addr.to_string(), Some("secret"), Some(&fp), false, client, controller)
+            .unwrap();
+        let status = engine.status();
+        assert_eq!((status.client_connected, status.controller_connected), (client, controller));
+        assert!(!status.connection_lost);
+
+        ep.close(0u32.into(), b"server stopped");
+        wait_until("the app notices", || engine.status().connection_lost);
+        let status = engine.status();
+        assert!(!status.client_connected && !status.controller_connected);
+
+        engine.disconnect();
+        assert!(!engine.status().connection_lost);
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+}
+
+#[test]
+fn waiting_for_approval_is_reported_and_can_be_cancelled() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (ep, addr, fp) = rt.block_on(async { make_test_server_endpoint() });
+    let request_withdrawn = rt.spawn(async move {
+        let conn = ep.accept().await.unwrap().await.unwrap();
+        let (_send, mut recv) = conn.accept_bi().await.unwrap();
+        recv.read_to_end(4096).await.unwrap();
+        conn.closed().await;
+    });
+
+    let (engine, tmp) = make_engine("approval");
+    let connecting = {
+        let engine = engine.clone();
+        std::thread::spawn(move || {
+            engine.connect(&addr.to_string(), Some("typo"), Some(&fp), false, true, false)
+        })
+    };
+    wait_until("approval is pending", || engine.status().awaiting_approval);
+    engine.disconnect();
+    let error = connecting.join().unwrap().unwrap_err().to_string();
+    assert_eq!(error, "Connection cancelled");
+    let status = engine.status();
+    assert!(!status.awaiting_approval && !status.client_connected && !status.connection_lost);
+    wait_until("the server sees it", || request_withdrawn.is_finished());
+    let _ = std::fs::remove_dir_all(tmp);
+}

@@ -14,11 +14,12 @@ use crate::{
     rdp::RemoteDesktopWindow,
     relay::RelayManager,
     state::{
-        hash_str, load_app_icon_image, ActivityLevel, ActivityLog, ClientRegistry, ClientSession,
-        ClipboardSyncHandle, ListenerState, ListenerStatus, PeerBridgeManager, PendingRegistry,
-        PortForwardEntry, ReverseForwardEntry, ReverseTargetMap, SettingsStore,
+        hash_str, load_app_icon_image, session_on, ActivityLevel, ActivityLog, ClientRegistry,
+        ClientSession, ClipboardSyncHandle, ListenerState, ListenerStatus, PeerBridgeManager,
+        PendingRegistry, PortForwardEntry, ReverseForwardEntry, ReverseTargetMap, SettingsStore,
         MAX_CLIPBOARD_BYTES,
     },
+    tailnet_card::{self, AddressWatch},
     terminal::RemoteTerminalWindow,
     tls::ServerTlsIdentity,
 };
@@ -172,6 +173,7 @@ pub struct DashboardView {
     listener_status: ListenerStatus,
     listener_state: ListenerState,
     ui_dirty: Arc<AtomicBool>,
+    addresses: AddressWatch,
     selected_client: Option<Uuid>,
     peer_target_client: Option<Uuid>,
     tokio_handle: tokio::runtime::Handle,
@@ -319,6 +321,7 @@ impl DashboardView {
         })
         .detach();
 
+        let addresses = AddressWatch::start(&tokio_handle, ui_dirty.clone());
         let focus_handle = cx.focus_handle();
         let initial_relay_url = settings_store.get().relay_url;
 
@@ -339,6 +342,7 @@ impl DashboardView {
             status_banner: listener_banner(&listener_state, listen_port),
             listener_state,
             ui_dirty,
+            addresses,
             selected_client: None,
             peer_target_client: None,
             tokio_handle,
@@ -485,8 +489,8 @@ impl DashboardView {
         let reg = self.registry.clone();
         let dirty = self.ui_dirty.clone();
         self.tokio_handle.spawn(async move {
-            let _ = stream_server_camera(conn, stop_rx).await;
-            if let Some(mut entry) = reg.get_mut(&client_id) {
+            let _ = stream_server_camera(conn.clone(), stop_rx).await;
+            if let Some(mut entry) = session_on(&reg, client_id, &conn) {
                 entry.cam_shutdown = None;
             }
             dirty.store(true, Ordering::Release);
@@ -517,8 +521,8 @@ impl DashboardView {
         let reg = self.registry.clone();
         let dirty = self.ui_dirty.clone();
         self.tokio_handle.spawn(async move {
-            let _ = stream_server_microphone(conn, stop_rx).await;
-            if let Some(mut entry) = reg.get_mut(&client_id) {
+            let _ = stream_server_microphone(conn.clone(), stop_rx).await;
+            if let Some(mut entry) = session_on(&reg, client_id, &conn) {
                 entry.mic_shutdown = None;
             }
             dirty.store(true, Ordering::Release);
@@ -707,7 +711,7 @@ impl DashboardView {
 
         self.tokio_handle.spawn(async move {
             match start_reverse_port_forward(
-                conn,
+                conn.clone(),
                 tunnel_id,
                 local_server_port,
                 remote_listen_port,
@@ -716,14 +720,21 @@ impl DashboardView {
             .await
             {
                 Ok((bound_port, shutdown_tx)) => {
-                    if let Some(mut entry) = reg.get_mut(&client_id) {
-                        entry.reverse_forwards.push(ReverseForwardEntry {
-                            id: tunnel_id,
-                            local_server_port,
-                            remote_listen_port: bound_port,
-                            shutdown_tx,
-                        });
-                    }
+                    // Without a session to own it, dropping `shutdown_tx` closes the tunnel.
+                    let Some(mut entry) = session_on(&reg, client_id, &conn) else {
+                        if let Ok(mut st) = status_out.lock() {
+                            *st = Some("El cliente se desconectó al abrir el reenvío.".into());
+                        }
+                        dirty.store(true, Ordering::Release);
+                        return;
+                    };
+                    entry.reverse_forwards.push(ReverseForwardEntry {
+                        id: tunnel_id,
+                        local_server_port,
+                        remote_listen_port: bound_port,
+                        shutdown_tx,
+                    });
+                    drop(entry);
                     let msg = format!(
                         "Reenvío reverso activo: cliente 127.0.0.1:{} → servidor :{}",
                         bound_port, local_server_port
@@ -934,7 +945,7 @@ impl DashboardView {
 
                 match res {
                     Ok(Ok(())) => {
-                        if let Some(mut entry) = reg.get_mut(&client_id) {
+                        if let Some(mut entry) = session_on(&reg, client_id, &session.conn) {
                             entry.mounted_target = None;
                         }
                         let msg = format!("Unidad desmontada: {}", existing_target);
@@ -969,9 +980,18 @@ impl DashboardView {
 
                 match res {
                     Ok(Ok(mounted_path)) => {
-                        if let Some(mut entry) = reg.get_mut(&client_id) {
-                            entry.mounted_target = Some(mounted_path.clone());
-                        }
+                        let Some(mut entry) = session_on(&reg, client_id, &session.conn) else {
+                            let _ = tokio::task::spawn_blocking(move || {
+                                unmount_webdav_os(&mounted_path)
+                            })
+                            .await;
+                            if let Ok(mut st) = status_out.lock() {
+                                *st = Some("El cliente se desconectó al montar la unidad.".into());
+                            }
+                            return;
+                        };
+                        entry.mounted_target = Some(mounted_path.clone());
+                        drop(entry);
                         let msg = format!("Unidad WebDAV montada en {}", mounted_path);
                         activity.push(ActivityLevel::Success, msg.clone());
                         if let Ok(mut st) = status_out.lock() {
@@ -1234,7 +1254,7 @@ impl DashboardView {
         }
     }
 
-    fn copy_text(&mut self, tag: &'static str, text: String, cx: &mut Context<Self>) {
+    pub(crate) fn copy_text(&mut self, tag: &'static str, text: String, cx: &mut Context<Self>) {
         cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
         self.copied_tag = Some(tag);
         self.status_banner = format!("Copiado al portapapeles: {}", text).into();
@@ -1425,6 +1445,12 @@ impl DashboardView {
                             ),
                     ),
             )
+            .child(tailnet_card::render(
+                &self.addresses,
+                self.listen_port,
+                self.copied_tag,
+                cx,
+            ))
             .child(
                 div()
                     .px_3()
@@ -2604,7 +2630,7 @@ impl DashboardView {
                             div()
                                 .text_xs()
                                 .text_color(rgb(0xa1a1aa))
-                                .child("Selecciona un cliente en el panel izquierdo o inicia el cliente con `auto` para descubrir este servidor automáticamente en tu LAN."),
+                                .child("Selecciona un cliente en el panel izquierdo o inicia el cliente con `auto` para descubrir este servidor automáticamente por Tailscale o en tu LAN."),
                         ),
                 ),
         };

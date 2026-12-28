@@ -3,12 +3,15 @@
 mod autostart;
 mod features;
 mod relay;
-mod tls;
 
 use anyhow::Result;
 use autostart::CliAction;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use dav_server::{fakels::FakeLs, localfs::LocalFs, DavHandler};
+use dialer::{
+    DialError, DialEvent, DialRequest, Dialer, Expectation, PeerLister, PinChange, PinStore,
+    Target, Trust, Via,
+};
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use http_body_util::BodyExt;
 use hyper::{
@@ -73,9 +76,7 @@ impl Body for WebDavBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<std::result::Result<HyperFrame<Self::Data>, Self::Error>>> {
         match self.as_mut().get_mut() {
-            WebDavBody::Buffered(opt) => {
-                Poll::Ready(opt.take().map(|b| Ok(HyperFrame::data(b))))
-            }
+            WebDavBody::Buffered(opt) => Poll::Ready(opt.take().map(|b| Ok(HyperFrame::data(b)))),
             WebDavBody::Streamed { inner, remaining } => {
                 let res = Pin::new(inner).poll_frame(cx);
                 if let Poll::Ready(Some(Ok(ref frame))) = res {
@@ -101,9 +102,7 @@ impl Body for WebDavBody {
                 let len = opt.as_ref().map(|b| b.len() as u64).unwrap_or(0);
                 hyper::body::SizeHint::with_exact(len)
             }
-            WebDavBody::Streamed { remaining, .. } => {
-                hyper::body::SizeHint::with_exact(*remaining)
-            }
+            WebDavBody::Streamed { remaining, .. } => hyper::body::SizeHint::with_exact(*remaining),
         }
     }
 }
@@ -149,7 +148,8 @@ fn main() -> Result<()> {
             }
 
             if cfg.daemon {
-                if cfg.launched_from_app_bundle {
+                // Started at login, neither the macOS app nor the Windows client has an output.
+                if cfg.launched_from_app_bundle || cfg!(windows) {
                     autostart::redirect_stdio_to_log();
                 } else {
                     let _ = autostart::prepare_log_file();
@@ -185,129 +185,176 @@ async fn run_client(cfg: autostart::RunConfig) -> Result<()> {
     };
 
     let endpoint = Endpoint::client("0.0.0.0:0".parse()?)?;
-    let known_servers_path = autostart::known_servers_path();
+    let pins = PinStore::new(autostart::known_servers_path());
+    let overlay_peers = cfg
+        .use_tailscale
+        .then(|| Arc::new(tailnet::own_desktop_peers) as PeerLister);
+    let dialer = Dialer::new(pins.clone(), overlay_peers);
+    let mut trust = cfg.trust;
 
     loop {
-        if let Some(ref raw_relay_url) = cfg.relay_url {
-            let parsed = protocol::relay::RelayClientUrl::parse(raw_relay_url)
-                .map_err(|e| anyhow::anyhow!(e))?;
-            let client_config = tls::build_client_config(
-                parsed.original_url.clone(),
-                cfg.cert_fingerprint.clone(),
-                cfg.trust_new_cert,
-                known_servers_path.clone(),
-            )?;
-
-            println!("🌐 Conectando al servidor vía URL pública {}...", parsed.original_url);
-            match relay::connect_over_relay(&parsed, client_config).await {
-                Ok(handle) => {
-                    let res = run_connected_session(
-                        handle.conn.clone(),
-                        &parsed.original_url,
-                        &info,
-                        cfg.auth_token.as_deref(),
-                        webdav_addr,
-                        &cfg.webdav_root,
-                    )
-                    .await;
-                    drop(handle);
-                    match res {
-                        Ok(_) => println!("Conexión cerrada limpiamente."),
-                        Err(e) => eprintln!("⚠️ Conexión perdida ({}). Reintentando en 5s...", e),
-                    }
-                }
-                Err(e) => eprintln!("⚠️ Error conectando al Relay ({}). Reintentando en 5s...", e),
-            }
-            tokio::time::sleep(Duration::from_secs(5)).await;
-            continue;
-        }
-
-        let target_addr = if cfg.auto_discover {
-            println!("🔎 Buscando servidor Remote Bridge en la red LAN (UDP :4434)...");
-            let discovered = tokio::task::spawn_blocking(|| {
-                tls::discover_lan_server(Duration::from_secs(3))
-            })
-            .await
-            .ok()
-            .flatten();
-            match discovered {
-                Some((addr, reply)) => {
-                    println!(
-                        "📡 Servidor LAN descubierto: {} ({}) [FP: {}]",
-                        reply.hostname,
-                        addr,
-                        protocol::short_fingerprint(&reply.cert_fingerprint)
-                    );
-                    addr
-                }
-                None => {
-                    println!(
-                        "⚠️ No se encontró servidor vía LAN; usando dirección de respaldo {}...",
-                        cfg.server_addr
-                    );
-                    cfg.server_addr
-                }
-            }
-        } else {
-            cfg.server_addr
+        let result = match &cfg.relay_url {
+            Some(url) => connect_via_relay(url, &cfg, &mut trust, &pins, &info, webdav_addr).await,
+            None => connect_direct(&dialer, &endpoint, &cfg, &mut trust, &info, webdav_addr).await,
         };
-
-        let client_config = tls::build_client_config(
-            target_addr.to_string(),
-            cfg.cert_fingerprint.clone(),
-            cfg.trust_new_cert,
-            known_servers_path.clone(),
-        )?;
-
-        println!("🔄 Conectando al servidor en {}...", target_addr);
-        match connect_and_run(
-            &endpoint,
-            client_config,
-            target_addr,
-            &info,
-            cfg.auth_token.as_deref(),
-            webdav_addr,
-            &cfg.webdav_root,
-        )
-        .await
-        {
-            Ok(_) => println!("Conexión cerrada limpiamente."),
-            Err(e) => eprintln!("⚠️ Conexión perdida ({}). Reintentando en 5s...", e),
+        match result {
+            Ok(()) => println!("Conexión cerrada limpiamente."),
+            Err(e) => eprintln!("⚠️ {}. Reintentando en 5s...", e),
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
     }
 }
 
-async fn connect_and_run(
-    endpoint: &Endpoint,
-    client_config: quinn::ClientConfig,
-    server_addr: SocketAddr,
+async fn connect_via_relay(
+    url: &str,
+    cfg: &autostart::RunConfig,
+    trust: &mut Trust,
+    pins: &PinStore,
     info: &ClientInfo,
-    auth_token: Option<&str>,
     webdav_addr: SocketAddr,
-    webdav_root: &PathBuf,
 ) -> Result<()> {
-    let conn = endpoint
-        .connect_with(client_config, server_addr, "localhost")?
-        .await?;
+    let parsed = protocol::relay::RelayClientUrl::parse(url).map_err(|e| anyhow::anyhow!(e))?;
+    let expectation = match &cfg.cert_fingerprint {
+        Some(fp) => Expectation::Exactly(fp.clone()),
+        None => Expectation::PinOrFirstUse {
+            replace_changed: *trust == Trust::ChangedCertificate,
+        },
+    };
+    let (client_config, report) =
+        dialer::build_client_config(&parsed.original_url, expectation, pins)?;
+
+    println!(
+        "🌐 Conectando al servidor vía URL pública {}...",
+        parsed.original_url
+    );
+    let handle = relay::connect_over_relay(&parsed, client_config)
+        .await
+        .map_err(|e| {
+            let report = report.lock().map(|r| r.clone()).unwrap_or_default();
+            match (report.mismatch_expected, report.presented) {
+                (Some(expected), Some(presented)) => {
+                    anyhow::anyhow!(describe_error(&DialError::FingerprintMismatch {
+                        address: parsed.original_url.clone(),
+                        expected,
+                        presented,
+                    }))
+                }
+                _ => anyhow::anyhow!("Error conectando al Relay ({})", e),
+            }
+        })?;
     run_connected_session(
-        conn,
-        &server_addr.to_string(),
+        handle.conn.clone(),
+        &parsed.original_url,
         info,
-        auth_token,
+        cfg,
+        trust,
         webdav_addr,
-        webdav_root,
     )
     .await
+    .map_err(|e| anyhow::anyhow!("Conexión perdida ({})", e))
+}
+
+async fn connect_direct(
+    dialer: &Dialer,
+    endpoint: &Endpoint,
+    cfg: &autostart::RunConfig,
+    trust: &mut Trust,
+    info: &ClientInfo,
+    webdav_addr: SocketAddr,
+) -> Result<()> {
+    let target = match &cfg.server_addr {
+        Some(addr) if !cfg.auto_discover => Target::Address(addr.clone()),
+        last_known => Target::Auto {
+            last_known: last_known.clone(),
+        },
+    };
+    let request = DialRequest {
+        target,
+        fingerprint: cfg.cert_fingerprint.clone(),
+        trust: *trust,
+    };
+    let link = dialer
+        .dial(endpoint, &request, &log_dial_event)
+        .await
+        .map_err(|e| anyhow::anyhow!(describe_error(&e)))?;
+
+    match link.pin {
+        PinChange::Unchanged => {}
+        PinChange::FirstUse => println!(
+            "🔐 Certificado TLS de {} fijado (TOFU): {}",
+            link.address, link.fingerprint
+        ),
+        PinChange::Replaced => println!(
+            "🔐 Huella TLS fijada para {} actualizada: {}",
+            link.address, link.fingerprint
+        ),
+    }
+    run_connected_session(link.conn, &link.address, info, cfg, trust, webdav_addr)
+        .await
+        .map_err(|e| anyhow::anyhow!("Conexión perdida ({})", e))
+}
+
+fn log_dial_event(event: DialEvent) {
+    match event {
+        DialEvent::SearchingOverlay => {
+            println!("🔎 Buscando el servidor en tus equipos de Tailscale (UDP :4434)...")
+        }
+        DialEvent::SearchingLan => {
+            println!("🔎 Buscando el servidor en la red LAN (UDP :4434)...")
+        }
+        DialEvent::Found {
+            via,
+            hostname,
+            addr,
+            fingerprint,
+        } => println!(
+            "📡 Servidor encontrado por {}: {} ({}) [FP: {}]",
+            if via == Via::Overlay {
+                "Tailscale"
+            } else {
+                "LAN"
+            },
+            hostname,
+            addr,
+            protocol::short_fingerprint(&fingerprint)
+        ),
+        DialEvent::Connecting { address } => {
+            println!("🔄 Conectando al servidor en {}...", address)
+        }
+        DialEvent::Failed { error, .. } => eprintln!("⚠️ {}", describe_error(&error)),
+    }
+}
+
+fn describe_error(error: &DialError) -> String {
+    match error {
+        DialError::NotFound => {
+            "No se encontró ningún servidor Remote Bridge por Tailscale ni en la LAN".to_string()
+        }
+        DialError::UnknownServer { addr, fingerprint } => format!(
+            "Respondió un servidor que no está emparejado con este equipo: {} (TLS {}). Si es el tuyo, vuelve a ejecutar el cliente con --trust-new-cert o --fingerprint",
+            addr,
+            protocol::short_fingerprint(fingerprint)
+        ),
+        DialError::FingerprintMismatch { address, expected, presented } => format!(
+            "El certificado TLS de {} no coincide (esperado: {}, recibido: {}); no se envió el token. Verifica el servidor o usa --trust-new-cert / --fingerprint",
+            address, expected, presented
+        ),
+        DialError::Resolve { address, reason } => {
+            format!("No se pudo resolver {} ({})", address, reason)
+        }
+        DialError::Connect { address, reason } => {
+            format!("No se pudo conectar con {} ({})", address, reason)
+        }
+    }
 }
 
 async fn run_connected_session(
     conn: Connection,
     display_target: &str,
     info: &ClientInfo,
-    auth_token: Option<&str>,
+    cfg: &autostart::RunConfig,
+    trust: &mut Trust,
     webdav_addr: SocketAddr,
-    webdav_root: &PathBuf,
 ) -> Result<()> {
     println!("🔒 Túnel QUIC establecido con {}", display_target);
 
@@ -324,7 +371,7 @@ async fn run_connected_session(
     let msg = bincode::serialize(&ControlMessage::RegisterV2 {
         protocol_version: PROTOCOL_VERSION,
         info: info.clone(),
-        token: auth_token.map(|s| s.to_string()),
+        token: cfg.auth_token.clone(),
     })?;
     send.write_all(&msg).await?;
     send.finish()?;
@@ -337,6 +384,10 @@ async fn run_connected_session(
                 "✅ Registrado como {} ({}) [protocolo v{}]",
                 info.hostname, info.id, PROTOCOL_VERSION
             );
+            if *trust != Trust::KnownOnly {
+                *trust = Trust::KnownOnly;
+                autostart::clear_trust_once();
+            }
         }
         ControlMessage::Rejected { reason } => {
             anyhow::bail!("Acceso rechazado por el servidor: {}", reason);
@@ -355,7 +406,7 @@ async fn run_connected_session(
 
     loop {
         let (send, recv) = conn.accept_bi().await?;
-        let root_dir = webdav_root.clone();
+        let root_dir = cfg.webdav_root.clone();
         let conn_for_stream = conn.clone();
         tokio::spawn(async move {
             if let Err(e) =
@@ -467,7 +518,10 @@ async fn handle_terminal(
     mut recv: RecvStream,
     working_dir: PathBuf,
 ) -> Result<()> {
-    println!("💻 Terminal PTY remota iniciada en {}", working_dir.display());
+    println!(
+        "💻 Terminal PTY remota iniciada en {}",
+        working_dir.display()
+    );
 
     let pty_system = native_pty_system();
     let pair = match pty_system.openpty(PtySize {
@@ -527,7 +581,10 @@ async fn handle_terminal(
         Err(e) => {
             let _ = send_terminal_output(
                 &mut send,
-                &TerminalOutput::Stderr(format!("No se pudo iniciar shell ({}): {}\n", shell_label, e)),
+                &TerminalOutput::Stderr(format!(
+                    "No se pudo iniciar shell ({}): {}\n",
+                    shell_label, e
+                )),
             )
             .await;
             let _ = send_terminal_output(&mut send, &TerminalOutput::Exited(None)).await;
@@ -541,11 +598,10 @@ async fn handle_terminal(
         .master
         .try_clone_reader()
         .map_err(|e| anyhow::anyhow!("No se pudo clonar lector PTY: {}", e))?;
-    let writer = Arc::new(Mutex::new(
-        pair.master
-            .take_writer()
-            .map_err(|e| anyhow::anyhow!("No se pudo obtener escritor PTY: {}", e))?,
-    ));
+    let writer =
+        Arc::new(Mutex::new(pair.master.take_writer().map_err(|e| {
+            anyhow::anyhow!("No se pudo obtener escritor PTY: {}", e)
+        })?));
     let master = Arc::new(Mutex::new(pair.master));
 
     let _ = send_terminal_output(
@@ -663,9 +719,8 @@ async fn handle_terminal(
     });
 
     let child_killer = child.clone_killer();
-    let wait_handle = tokio::task::spawn_blocking(move || {
-        child.wait().ok().map(|s| s.exit_code() as i32)
-    });
+    let wait_handle =
+        tokio::task::spawn_blocking(move || child.wait().ok().map(|s| s.exit_code() as i32));
 
     let mut wait_shutdown = shutdown_tx.subscribe();
     let exit_code = tokio::select! {
@@ -718,14 +773,7 @@ fn quality_params(code: u8, rtt_ms: u128) -> (u32, u8, Duration) {
     }
 }
 
-fn hash_rgb_tile(
-    rgb: &[u8],
-    frame_w: u32,
-    tx: u32,
-    ty: u32,
-    tw: u32,
-    th: u32,
-) -> u64 {
+fn hash_rgb_tile(rgb: &[u8], frame_w: u32, tx: u32, ty: u32, tw: u32, th: u32) -> u64 {
     let stride = (frame_w as usize) * 3;
     let row_bytes = (tw as usize) * 3;
     let mut hash: u64 = 0xcbf29ce484222325;
@@ -735,8 +783,14 @@ fn hash_rgb_tile(
         let mut i = 0;
         while i + 8 <= row.len() {
             let chunk = u64::from_ne_bytes([
-                row[i], row[i + 1], row[i + 2], row[i + 3],
-                row[i + 4], row[i + 5], row[i + 6], row[i + 7],
+                row[i],
+                row[i + 1],
+                row[i + 2],
+                row[i + 3],
+                row[i + 4],
+                row[i + 5],
+                row[i + 6],
+                row[i + 7],
             ]);
             hash ^= chunk;
             hash = hash.wrapping_mul(0x100000001b3);
@@ -1045,7 +1099,8 @@ async fn handle_remote_desktop(
         let mut active_mon_idx: u8 = 0;
         let mut monitor_count: u8 = 1;
         let mut rgb_buf: Vec<u8> = Vec::with_capacity(1920 * 1080 * 3);
-        let mut tile_rgb_buf: Vec<u8> = Vec::with_capacity((RDP_TILE_SIZE * RDP_TILE_SIZE * 3) as usize);
+        let mut tile_rgb_buf: Vec<u8> =
+            Vec::with_capacity((RDP_TILE_SIZE * RDP_TILE_SIZE * 3) as usize);
         let mut jpeg_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
         let mut encoded_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
         let mut prev_tile_hashes: Vec<u64> = Vec::new();
@@ -1169,11 +1224,25 @@ async fn handle_remote_desktop(
                             Some(rects) => {
                                 let mut tiles = Vec::with_capacity(rects.len());
                                 for (tx, ty, tw, th) in rects {
-                                    extract_rgb_tile(&rgb_buf, width, tx, ty, tw, th, &mut tile_rgb_buf);
+                                    extract_rgb_tile(
+                                        &rgb_buf,
+                                        width,
+                                        tx,
+                                        ty,
+                                        tw,
+                                        th,
+                                        &mut tile_rgb_buf,
+                                    );
                                     let mut tile_jpeg = Vec::with_capacity(8192);
-                                    let mut enc = JpegEncoder::new_with_quality(&mut tile_jpeg, jpeg_quality);
+                                    let mut enc =
+                                        JpegEncoder::new_with_quality(&mut tile_jpeg, jpeg_quality);
                                     if enc
-                                        .encode(&tile_rgb_buf, tw, th, image::ExtendedColorType::Rgb8)
+                                        .encode(
+                                            &tile_rgb_buf,
+                                            tw,
+                                            th,
+                                            image::ExtendedColorType::Rgb8,
+                                        )
                                         .is_ok()
                                     {
                                         tiles.push(DirtyTile {
@@ -1198,7 +1267,12 @@ async fn handle_remote_desktop(
                                 jpeg_buf.clear();
                                 let mut encoder =
                                     JpegEncoder::new_with_quality(&mut jpeg_buf, jpeg_quality);
-                                encoder.encode(&rgb_buf, width, height, image::ExtendedColorType::Rgb8)?;
+                                encoder.encode(
+                                    &rgb_buf,
+                                    width,
+                                    height,
+                                    image::ExtendedColorType::Rgb8,
+                                )?;
                                 VideoFrame {
                                     width,
                                     height,
@@ -1425,10 +1499,9 @@ async fn inject_virtual_camera(mut recv: RecvStream) -> Result<()> {
             #[cfg(target_os = "linux")]
             if let Some(ref mut file) = v4l2_file {
                 use std::io::Write;
-                if let Ok(dyn_img) = image::load_from_memory_with_format(
-                    &pkt.jpeg_data,
-                    image::ImageFormat::Jpeg,
-                ) {
+                if let Ok(dyn_img) =
+                    image::load_from_memory_with_format(&pkt.jpeg_data, image::ImageFormat::Jpeg)
+                {
                     let rgb = dyn_img.to_rgb8();
                     let _ = file.write_all(rgb.as_raw());
                 }
@@ -1556,13 +1629,15 @@ mod tests {
         // First frame forces keyframe (None)
         assert!(compute_dirty_tiles(&rgb, width, height, &mut hashes, &mut dims, true).is_none());
         // Identical frame yields 0 dirty tiles
-        let empty = compute_dirty_tiles(&rgb, width, height, &mut hashes, &mut dims, false).unwrap();
+        let empty =
+            compute_dirty_tiles(&rgb, width, height, &mut hashes, &mut dims, false).unwrap();
         assert!(empty.is_empty());
 
         // Mutate one pixel in bottom-right tile (128..256, 128..256)
         let idx = ((140 * width + 140) * 3) as usize;
         rgb[idx] = 255;
-        let dirty = compute_dirty_tiles(&rgb, width, height, &mut hashes, &mut dims, false).unwrap();
+        let dirty =
+            compute_dirty_tiles(&rgb, width, height, &mut hashes, &mut dims, false).unwrap();
         assert_eq!(dirty, vec![(128, 128, 128, 128)]);
     }
 

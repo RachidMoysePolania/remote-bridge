@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
+use dialer::{ServerAddress, Trust};
 use std::{
     fs::{self, OpenOptions},
-    net::SocketAddr,
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -25,6 +25,8 @@ const WINDOWS_RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\R
 #[cfg(target_os = "windows")]
 const WINDOWS_RUN_VALUE: &str = "RemoteBridgeClient";
 const MAX_LOG_FILE_BYTES: u64 = 5 * 1024 * 1024;
+/// Written as `server_addr` when no address is known, because older clients require the key.
+const NO_ADDRESS: &str = "127.0.0.1:4433";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliAction {
@@ -35,13 +37,15 @@ pub enum CliAction {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunConfig {
-    pub server_addr: SocketAddr,
+    /// The address to use, or with `auto_discover` the last one known.
+    pub server_addr: Option<ServerAddress>,
     pub relay_url: Option<String>,
     pub auto_discover: bool,
     pub webdav_root: PathBuf,
     pub auth_token: Option<String>,
     pub cert_fingerprint: Option<String>,
-    pub trust_new_cert: bool,
+    pub trust: Trust,
+    pub use_tailscale: bool,
     pub daemon: bool,
     pub foreground: bool,
     pub install_autostart: bool,
@@ -52,21 +56,26 @@ impl RunConfig {
     pub fn target_cli_arg(&self) -> String {
         if let Some(ref url) = self.relay_url {
             url.clone()
-        } else if self.auto_discover {
-            "auto".to_string()
         } else {
-            self.server_addr.to_string()
+            match &self.server_addr {
+                Some(addr) if !self.auto_discover => addr.to_string(),
+                _ => "auto".to_string(),
+            }
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SavedConfig {
-    pub server_addr: SocketAddr,
+    pub server_addr: Option<ServerAddress>,
     pub relay_url: Option<String>,
+    pub auto_discover: bool,
     pub webdav_root: PathBuf,
     pub auth_token: Option<String>,
     pub cert_fingerprint: Option<String>,
+    pub use_tailscale: bool,
+    /// Handed to the background client and cleared once it registers.
+    pub trust_once: Trust,
 }
 
 pub fn running_inside_macos_app_bundle() -> bool {
@@ -101,6 +110,7 @@ where
     let mut cli_token: Option<String> = None;
     let mut cli_fingerprint: Option<String> = None;
     let mut trust_new_cert = false;
+    let mut cli_tailscale: Option<bool> = None;
     let mut positional = Vec::new();
 
     let mut iter = args.into_iter().skip(1);
@@ -128,10 +138,10 @@ where
             "-f" | "--foreground" => foreground = true,
             "--no-autostart" => no_autostart = true,
             "--trust-new-cert" => trust_new_cert = true,
+            "--tailscale" => cli_tailscale = Some(true),
+            "--no-tailscale" => cli_tailscale = Some(false),
             "--token" => {
-                let tok = iter
-                    .next()
-                    .context("La opción --token requiere un valor")?;
+                let tok = iter.next().context("La opción --token requiere un valor")?;
                 if !tok.trim().is_empty() {
                     cli_token = Some(tok.trim().to_string());
                 }
@@ -159,45 +169,33 @@ where
         daemon = true;
     }
 
-    let (server_addr, relay_url, auto_discover): (SocketAddr, Option<String>, bool) =
-        match positional.first() {
-            Some(addr_str) if addr_str.eq_ignore_ascii_case("auto") => (
-                saved
-                    .as_ref()
-                    .map(|c| c.server_addr)
-                    .unwrap_or_else(|| "127.0.0.1:4433".parse().unwrap()),
-                None,
-                true,
-            ),
-            Some(addr_str)
-                if addr_str.starts_with("https://")
-                    || addr_str.starts_with("http://")
-                    || addr_str.starts_with("rb://")
-                    || addr_str.starts_with("rb+http://") =>
-            {
-                let parsed = protocol::relay::RelayClientUrl::parse(addr_str)
-                    .map_err(|e| anyhow::anyhow!("URL de túnel inválida: {}", e))?;
-                (
-                    saved
-                        .as_ref()
-                        .map(|c| c.server_addr)
-                        .unwrap_or_else(|| "127.0.0.1:4433".parse().unwrap()),
-                    Some(parsed.original_url),
-                    false,
+    let saved_addr = saved.as_ref().and_then(|c| c.server_addr.clone());
+    let (server_addr, relay_url, auto_discover) = match positional.first() {
+        Some(target) if target.eq_ignore_ascii_case("auto") => (saved_addr, None, true),
+        Some(target)
+            if target.starts_with("https://")
+                || target.starts_with("http://")
+                || target.starts_with("rb://")
+                || target.starts_with("rb+http://") =>
+        {
+            let parsed = protocol::relay::RelayClientUrl::parse(target)
+                .map_err(|e| anyhow::anyhow!("URL de túnel inválida: {}", e))?;
+            (saved_addr, Some(parsed.original_url), false)
+        }
+        Some(target) => {
+            let addr: ServerAddress = target.parse().map_err(|_| {
+                anyhow::anyhow!(
+                    "Dirección de servidor inválida: {} (usa IP[:PUERTO], nombre MagicDNS[:PUERTO], auto o una URL)",
+                    target
                 )
-            }
-            Some(addr_str) => (
-                addr_str
-                    .parse()
-                    .with_context(|| format!("Dirección de servidor inválida: {}", addr_str))?,
-                None,
-                false,
-            ),
-            None => match saved.as_ref() {
-                Some(c) => (c.server_addr, c.relay_url.clone(), false),
-                None => ("127.0.0.1:4433".parse().unwrap(), None, true),
-            },
-        };
+            })?;
+            (Some(addr), None, false)
+        }
+        None => match saved.as_ref() {
+            Some(c) => (saved_addr, c.relay_url.clone(), c.auto_discover),
+            None => (None, None, true),
+        },
+    };
 
     let raw_root = match positional.get(1) {
         Some(path_str) => PathBuf::from(path_str),
@@ -208,17 +206,35 @@ where
     };
     let webdav_root = resolve_clean_path(&raw_root);
 
-    let auth_token = cli_token
-        .or_else(|| {
-            std::env::var("REMOTE_BRIDGE_TOKEN")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        })
-        .or_else(|| saved.as_ref().and_then(|c| c.auth_token.clone()));
+    let given_token = cli_token.or_else(|| {
+        std::env::var("REMOTE_BRIDGE_TOKEN")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    });
+    let saved_token = saved.as_ref().and_then(|c| c.auth_token.clone());
 
-    let cert_fingerprint = cli_fingerprint
-        .or_else(|| saved.and_then(|c| c.cert_fingerprint));
+    let trust = if trust_new_cert {
+        Trust::ChangedCertificate
+    } else if daemon {
+        saved.as_ref().map(|c| c.trust_once).unwrap_or_default()
+    } else if given_token.is_some() && given_token != saved_token {
+        // Typing a different token means pairing again, possibly with another server.
+        Trust::NewServer
+    } else {
+        Trust::KnownOnly
+    };
+    let auth_token = given_token.or(saved_token);
+
+    let use_tailscale = cli_tailscale
+        .or_else(|| saved.as_ref().map(|c| c.use_tailscale))
+        .unwrap_or(true);
+
+    let cert_fingerprint = cli_fingerprint.or_else(|| {
+        saved
+            .and_then(|c| c.cert_fingerprint)
+            .filter(|_| trust != Trust::ChangedCertificate)
+    });
 
     let install_autostart = !daemon && !foreground && !no_autostart;
 
@@ -229,7 +245,8 @@ where
         webdav_root,
         auth_token,
         cert_fingerprint,
-        trust_new_cert,
+        trust,
+        use_tailscale,
         daemon,
         foreground,
         install_autostart,
@@ -241,15 +258,19 @@ pub fn print_help() {
     println!(
         "Remote Bridge Client\n\n\
          USO:\n\
-         \tclient [OPCIONES] [SERVIDOR_IP:PUERTO | auto] [CARPETA_WEBDAV]\n\n\
+         \tclient [OPCIONES] [SERVIDOR | auto] [CARPETA_WEBDAV]\n\n\
+         SERVIDOR:\n\
+         \tIP de Tailscale o LAN, nombre MagicDNS (equipo.tailnet.ts.net) o URL pública. Puerto 4433 si se omite.\n\n\
          POR DEFECTO:\n\
          \tRegistra el inicio automático al iniciar sesión y ejecuta el cliente en segundo plano.\n\
-         \tSi se usa 'auto' (o no hay IP guardada), busca automáticamente el servidor en la LAN.\n\
+         \tSi se usa 'auto' (o no hay IP guardada), busca el servidor primero en\n\
+         \ttus equipos de Tailscale y después en la LAN.\n\
          \tEn macOS instala y firma ~/Applications/RemoteBridgeClient.app para compatibilidad con Red Local.\n\n\
          OPCIONES:\n\
          \t    --token <TOKEN>        Token de emparejamiento del servidor (o REMOTE_BRIDGE_TOKEN)\n\
          \t    --fingerprint <SHA256> Fija explícitamente la huella SHA-256 TLS del servidor\n\
-         \t    --trust-new-cert       Actualiza la huella TLS fijada si el servidor rotó su certificado\n\
+         \t    --trust-new-cert       Actualiza la huella TLS fijada si el servidor rotó su certificado o cambió\n\
+         \t    --no-tailscale         No busca el servidor por Tailscale (se recuerda; --tailscale lo reactiva)\n\
          \t-f, --foreground           Ejecuta en primer plano sin pasar a segundo plano ni modificar autostart\n\
          \t    --no-autostart         No registra/modifica el inicio automático al iniciar sesión\n\
          \t    --uninstall            Detiene el cliente en segundo plano y elimina el inicio automático\n\
@@ -289,8 +310,26 @@ pub fn redirect_stdio_to_log() {
     }
 }
 
-#[cfg(not(unix))]
-pub fn redirect_stdio_to_log() {}
+#[cfg(windows)]
+pub fn redirect_stdio_to_log() {
+    use std::os::windows::io::{IntoRawHandle, RawHandle};
+    extern "system" {
+        fn SetStdHandle(nStdHandle: u32, hHandle: RawHandle) -> i32;
+    }
+    const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+    const STD_ERROR_HANDLE: u32 = -12i32 as u32;
+    let Ok(log_path) = prepare_log_file() else {
+        return;
+    };
+    if let Ok(file) = OpenOptions::new().create(true).append(true).open(&log_path) {
+        // The standard handles must stay open for as long as the process runs.
+        let handle = file.into_raw_handle();
+        unsafe {
+            let _ = SetStdHandle(STD_OUTPUT_HANDLE, handle);
+            let _ = SetStdHandle(STD_ERROR_HANDLE, handle);
+        }
+    }
+}
 
 fn default_webdav_root() -> PathBuf {
     let cwd = std::env::current_dir().ok();
@@ -378,79 +417,81 @@ pub fn known_servers_path() -> Option<PathBuf> {
 
 pub fn serialize_saved_config(cfg: &SavedConfig) -> String {
     let mut out = format!(
-        "server_addr={}\nwebdav_root={}\n",
-        cfg.server_addr,
+        "server_addr={}\nauto_discover={}\ntailscale={}\nwebdav_root={}\n",
+        cfg.server_addr
+            .as_ref()
+            .map_or_else(|| NO_ADDRESS.to_string(), |a| a.to_string()),
+        cfg.auto_discover,
+        cfg.use_tailscale,
         cfg.webdav_root.to_string_lossy()
     );
-    if let Some(ref url) = cfg.relay_url {
-        out.push_str(&format!("relay_url={}\n", url));
+    match cfg.trust_once {
+        Trust::KnownOnly => {}
+        Trust::NewServer => out.push_str("trust_once=server\n"),
+        Trust::ChangedCertificate => out.push_str("trust_once=certificate\n"),
     }
-    if let Some(ref tok) = cfg.auth_token {
-        out.push_str(&format!("auth_token={}\n", tok));
-    }
-    if let Some(ref fp) = cfg.cert_fingerprint {
-        out.push_str(&format!("cert_fingerprint={}\n", fp));
+    for (key, value) in [
+        ("relay_url", &cfg.relay_url),
+        ("auth_token", &cfg.auth_token),
+        ("cert_fingerprint", &cfg.cert_fingerprint),
+    ] {
+        if let Some(value) = value {
+            out.push_str(&format!("{}={}\n", key, value));
+        }
     }
     out
 }
 
 pub fn parse_saved_config(content: &str) -> Option<SavedConfig> {
-    let mut server_addr: Option<SocketAddr> = None;
-    let mut relay_url: Option<String> = None;
-    let mut webdav_root: Option<PathBuf> = None;
-    let mut auth_token: Option<String> = None;
-    let mut cert_fingerprint: Option<String> = None;
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if let Some(val) = trimmed.strip_prefix("server_addr=") {
-            server_addr = val.trim().parse().ok();
-        } else if let Some(val) = trimmed.strip_prefix("relay_url=") {
-            if !val.trim().is_empty() {
-                relay_url = Some(val.trim().to_string());
-            }
-        } else if let Some(val) = trimmed.strip_prefix("webdav_root=") {
-            if !val.trim().is_empty() {
-                webdav_root = Some(PathBuf::from(val.trim()));
-            }
-        } else if let Some(val) = trimmed.strip_prefix("auth_token=") {
-            if !val.trim().is_empty() {
-                auth_token = Some(val.trim().to_string());
-            }
-        } else if let Some(val) = trimmed.strip_prefix("cert_fingerprint=") {
-            if !val.trim().is_empty() {
-                cert_fingerprint = Some(val.trim().to_string());
-            }
-        }
-    }
+    let value = |key: &str| {
+        content
+            .lines()
+            .filter_map(|line| line.trim().split_once('='))
+            .filter(|(k, v)| *k == key && !v.trim().is_empty())
+            .map(|(_, v)| v.trim().to_string())
+            .last()
+    };
+    let server_addr: ServerAddress = value("server_addr")?.parse().ok()?;
+    let relay_url = value("relay_url");
+    // Clients before the `auto_discover` key saved `auto` as this placeholder address.
+    let is_placeholder = server_addr.to_string() == NO_ADDRESS;
+    let auto_discover = match value("auto_discover") {
+        Some(v) => v == "true",
+        None => is_placeholder && relay_url.is_none(),
+    };
     Some(SavedConfig {
-        server_addr: server_addr?,
+        server_addr: Some(server_addr).filter(|_| !(is_placeholder && auto_discover)),
         relay_url,
-        webdav_root: webdav_root?,
-        auth_token,
-        cert_fingerprint,
+        auto_discover,
+        webdav_root: PathBuf::from(value("webdav_root")?),
+        auth_token: value("auth_token"),
+        cert_fingerprint: value("cert_fingerprint"),
+        use_tailscale: value("tailscale").as_deref() != Some("false"),
+        trust_once: match value("trust_once").as_deref() {
+            Some("server") => Trust::NewServer,
+            Some("certificate") => Trust::ChangedCertificate,
+            _ => Trust::KnownOnly,
+        },
     })
 }
 
-fn save_config(
-    server_addr: SocketAddr,
-    relay_url: Option<String>,
-    webdav_root: &Path,
-    auth_token: Option<String>,
-    cert_fingerprint: Option<String>,
-) -> Result<()> {
+fn save_config(cfg: &SavedConfig) -> Result<()> {
     let path = config_file_path()?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let content = serialize_saved_config(&SavedConfig {
-        server_addr,
-        relay_url,
-        webdav_root: webdav_root.to_path_buf(),
-        auth_token,
-        cert_fingerprint,
-    });
-    fs::write(path, content)?;
+    fs::write(path, serialize_saved_config(cfg))?;
     Ok(())
+}
+
+/// A one-time permission must not outlive the registration it was given for.
+pub fn clear_trust_once() {
+    if let Some(mut cfg) = load_saved_config() {
+        if cfg.trust_once != Trust::KnownOnly {
+            cfg.trust_once = Trust::KnownOnly;
+            let _ = save_config(&cfg);
+        }
+    }
 }
 
 fn load_saved_config() -> Option<SavedConfig> {
@@ -609,13 +650,16 @@ fn spawn_detached_daemon(exe: &Path, target_arg: &str, webdav_root: &Path) -> Re
 pub fn install_and_launch_background(cfg: &RunConfig) -> Result<()> {
     let exe = resolve_clean_path(&std::env::current_exe()?);
     let log_path = prepare_log_file()?;
-    let _ = save_config(
-        cfg.server_addr,
-        cfg.relay_url.clone(),
-        &cfg.webdav_root,
-        cfg.auth_token.clone(),
-        cfg.cert_fingerprint.clone(),
-    );
+    let _ = save_config(&SavedConfig {
+        server_addr: cfg.server_addr.clone(),
+        relay_url: cfg.relay_url.clone(),
+        auto_discover: cfg.auto_discover,
+        webdav_root: cfg.webdav_root.clone(),
+        auth_token: cfg.auth_token.clone(),
+        cert_fingerprint: cfg.cert_fingerprint.clone(),
+        use_tailscale: cfg.use_tailscale,
+        trust_once: cfg.trust,
+    });
     let target_arg = cfg.target_cli_arg();
 
     #[cfg(target_os = "macos")]
@@ -642,7 +686,11 @@ pub fn install_and_launch_background(cfg: &RunConfig) -> Result<()> {
             .context("No se pudo lanzar RemoteBridgeClient.app mediante /usr/bin/open")?;
 
         if !status.success() {
-            anyhow::bail!("open devolvió estado {} al iniciar {}", status, app_bundle.display());
+            anyhow::bail!(
+                "open devolvió estado {} al iniciar {}",
+                status,
+                app_bundle.display()
+            );
         }
 
         if cfg.install_autostart {
@@ -651,7 +699,10 @@ pub fn install_and_launch_background(cfg: &RunConfig) -> Result<()> {
                 app_bundle.display()
             );
         } else {
-            println!("✅ Cliente iniciado en segundo plano ({}).", app_bundle.display());
+            println!(
+                "✅ Cliente iniciado en segundo plano ({}).",
+                app_bundle.display()
+            );
         }
         println!("📝 Logs: {}", log_path.display());
         println!(
@@ -746,7 +797,9 @@ pub fn uninstall_autostart_and_stop() -> Result<()> {
         if let Ok(cfg_path) = config_file_path() {
             let _ = fs::remove_file(cfg_path);
         }
-        println!("🗑️ Inicio automático, app bundle y cliente en segundo plano eliminados en macOS.");
+        println!(
+            "🗑️ Inicio automático, app bundle y cliente en segundo plano eliminados en macOS."
+        );
         Ok(())
     }
 
@@ -810,7 +863,10 @@ fn stop_macos_instances() {
     }
     stop_previous_pid_instance();
     let _ = Command::new("pkill")
-        .args(["-f", "RemoteBridgeClient.app/Contents/MacOS/RemoteBridgeClient"])
+        .args([
+            "-f",
+            "RemoteBridgeClient.app/Contents/MacOS/RemoteBridgeClient",
+        ])
         .output();
     std::thread::sleep(std::time::Duration::from_millis(150));
 }
@@ -1094,11 +1150,7 @@ fn quote_windows_arg(arg: &str) -> String {
 }
 
 #[cfg(any(target_os = "windows", test))]
-pub fn build_windows_run_command(
-    exe: &Path,
-    target_arg: &str,
-    webdav_root: &Path,
-) -> String {
+pub fn build_windows_run_command(exe: &Path, target_arg: &str, webdav_root: &Path) -> String {
     format!(
         "{} --daemon {} {}",
         quote_windows_arg(&exe.to_string_lossy()),
@@ -1166,6 +1218,110 @@ pub fn build_linux_desktop_entry(
 mod tests {
     use super::*;
 
+    fn saved_at(addr: &str) -> SavedConfig {
+        SavedConfig {
+            server_addr: Some(addr.parse().unwrap()),
+            relay_url: None,
+            auto_discover: false,
+            webdav_root: PathBuf::from("/Users/dev"),
+            auth_token: Some("RB-OLD".to_string()),
+            cert_fingerprint: None,
+            use_tailscale: true,
+            trust_once: Trust::KnownOnly,
+        }
+    }
+
+    fn run(args: &[&str], saved: Option<SavedConfig>) -> RunConfig {
+        let args = std::iter::once("client").chain(args.iter().copied());
+        match parse_cli_args_with_context(args.map(String::from), false, saved).unwrap() {
+            CliAction::Run(cfg) => cfg,
+            other => panic!("expected Run, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn config_from_an_older_client_keeps_its_lan_address() {
+        let saved = parse_saved_config(
+            "server_addr=192.168.1.53:4433\nwebdav_root=/Users/dev\nauth_token=RB-OLD\n",
+        )
+        .unwrap();
+        assert_eq!(saved, saved_at("192.168.1.53:4433"));
+
+        let cfg = run(&[], Some(saved));
+        assert_eq!(cfg.target_cli_arg(), "192.168.1.53:4433");
+        assert!(cfg.use_tailscale && !cfg.auto_discover);
+    }
+
+    #[test]
+    fn auto_survives_a_restart_without_arguments() {
+        let cfg = run(&["auto"], None);
+        assert_eq!((cfg.server_addr.clone(), cfg.auto_discover), (None, true));
+
+        let mut saved = saved_at("192.168.1.53:4433");
+        saved.server_addr = None;
+        saved.auto_discover = true;
+        let raw = serialize_saved_config(&saved);
+        assert!(raw.contains("server_addr=127.0.0.1:4433\n"));
+        assert_eq!(parse_saved_config(&raw), Some(saved));
+
+        let legacy = parse_saved_config("server_addr=127.0.0.1:4433\nwebdav_root=/x\n").unwrap();
+        assert!(run(&[], Some(legacy)).auto_discover);
+    }
+
+    #[test]
+    fn accepts_magicdns_names_and_addresses_without_a_port() {
+        for (given, expected) in [
+            ("cachyos.tail1234.ts.net", "cachyos.tail1234.ts.net:4433"),
+            ("100.101.102.103", "100.101.102.103:4433"),
+            ("cachyos:5000", "cachyos:5000"),
+        ] {
+            assert_eq!(run(&[given], None).target_cli_arg(), expected);
+        }
+        let bad = ["client", "192.168.1:4433"].map(String::from);
+        assert!(parse_cli_args_with_context(bad, false, None).is_err());
+    }
+
+    #[test]
+    fn pairing_permission_needs_a_new_token_or_flag_and_reaches_the_daemon() {
+        let saved = || Some(saved_at("192.168.1.53:4433"));
+        assert_eq!(run(&["auto"], saved()).trust, Trust::KnownOnly);
+        assert_eq!(
+            run(&["--token", "RB-OLD", "auto"], saved()).trust,
+            Trust::KnownOnly
+        );
+        assert_eq!(
+            run(&["--token", "RB-NEW", "auto"], saved()).trust,
+            Trust::NewServer
+        );
+
+        let mut pinned = saved_at("192.168.1.53:4433");
+        pinned.cert_fingerprint = Some("AA:BB".to_string());
+        let cfg = run(&["--trust-new-cert"], Some(pinned.clone()));
+        assert_eq!(
+            (cfg.trust, cfg.cert_fingerprint),
+            (Trust::ChangedCertificate, None)
+        );
+
+        pinned.trust_once = Trust::NewServer;
+        assert_eq!(
+            run(&["--daemon", "auto"], Some(pinned.clone())).trust,
+            Trust::NewServer
+        );
+        assert_eq!(
+            run(&["--foreground", "auto"], Some(pinned)).trust,
+            Trust::KnownOnly
+        );
+    }
+
+    #[test]
+    fn tailscale_opt_out_is_remembered() {
+        assert!(run(&["auto"], None).use_tailscale);
+        let mut saved = saved_at("192.168.1.53:4433");
+        saved.use_tailscale = run(&["--no-tailscale"], None).use_tailscale;
+        assert!(!run(&["--daemon"], Some(saved.clone())).use_tailscale);
+        assert!(run(&["--tailscale"], Some(saved)).use_tailscale);
+    }
+
     #[test]
     fn default_invocation_enables_autostart_and_background() {
         let action = parse_cli_args_with_context(
@@ -1180,7 +1336,7 @@ mod tests {
         .unwrap();
         match action {
             CliAction::Run(cfg) => {
-                assert_eq!(cfg.server_addr, "192.168.1.50:4433".parse().unwrap());
+                assert_eq!(cfg.server_addr, Some("192.168.1.50:4433".parse().unwrap()));
                 assert!(!cfg.daemon);
                 assert!(!cfg.foreground);
                 assert!(cfg.install_autostart);
@@ -1258,11 +1414,8 @@ mod tests {
     #[test]
     fn macos_app_bundle_launch_uses_saved_config_and_ignores_psn() {
         let saved = SavedConfig {
-            server_addr: "192.168.1.53:4433".parse().unwrap(),
-            relay_url: None,
-            webdav_root: PathBuf::from("/Users/dev"),
             auth_token: Some("secret-123".to_string()),
-            cert_fingerprint: None,
+            ..saved_at("192.168.1.53:4433")
         };
         let action = parse_cli_args_with_context(
             [
@@ -1279,7 +1432,7 @@ mod tests {
                 assert!(cfg.daemon);
                 assert!(cfg.launched_from_app_bundle);
                 assert!(!cfg.install_autostart);
-                assert_eq!(cfg.server_addr, "192.168.1.53:4433".parse().unwrap());
+                assert_eq!(cfg.server_addr, Some("192.168.1.53:4433".parse().unwrap()));
                 assert_eq!(cfg.auth_token.as_deref(), Some("secret-123"));
             }
             other => panic!("expected Run, got {:?}", other),
@@ -1289,11 +1442,14 @@ mod tests {
     #[test]
     fn saved_config_roundtrip() {
         let cfg = SavedConfig {
-            server_addr: "192.168.1.53:4433".parse().unwrap(),
+            server_addr: Some("cachyos.tail1234.ts.net:4433".parse().unwrap()),
             relay_url: Some("https://amber-falcon-4821.bridge.example.com".to_string()),
+            auto_discover: false,
             webdav_root: PathBuf::from("/Users/rachidmoyse/My Projects"),
             auth_token: Some("pair-tok-42".to_string()),
             cert_fingerprint: Some("AA:BB:CC:DD".to_string()),
+            use_tailscale: false,
+            trust_once: Trust::ChangedCertificate,
         };
         let raw = serialize_saved_config(&cfg);
         assert_eq!(parse_saved_config(&raw), Some(cfg));
@@ -1312,9 +1468,8 @@ mod tests {
         ));
         assert!(agent.contains("<string>/usr/bin/open</string>"));
         assert!(agent.contains("<string>-g</string>"));
-        assert!(agent.contains(
-            "<string>/Users/dev/A &amp; B/Applications/RemoteBridgeClient.app</string>"
-        ));
+        assert!(agent
+            .contains("<string>/Users/dev/A &amp; B/Applications/RemoteBridgeClient.app</string>"));
         assert!(agent.contains("<key>RunAtLoad</key>\n    <true/>"));
         assert!(!agent.contains("<key>KeepAlive</key>"));
     }

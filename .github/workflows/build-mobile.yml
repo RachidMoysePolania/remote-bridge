@@ -5,12 +5,16 @@ on:
     branches: [main]
     paths:
       - "protocol/**"
+      - "dialer/**"
+      - "tailnet/**"
       - "mobile-core/**"
       - "mobile/**"
       - ".github/workflows/build-mobile.yml"
   pull_request:
     paths:
       - "protocol/**"
+      - "dialer/**"
+      - "tailnet/**"
       - "mobile-core/**"
       - "mobile/**"
       - ".github/workflows/build-mobile.yml"

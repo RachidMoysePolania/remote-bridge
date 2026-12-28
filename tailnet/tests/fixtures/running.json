@@ -1,0 +1,74 @@
+{
+  "Version": "1.106.6",
+  "TUN": true,
+  "BackendState": "Running",
+  "HaveNodeKey": true,
+  "AuthURL": "",
+  "TailscaleIPs": ["100.101.102.103", "fd7a:115c:a1e0::6701:6667"],
+  "Self": {
+    "HostName": "MacBook",
+    "DNSName": "macbook.tail1234.ts.net.",
+    "OS": "macOS",
+    "UserID": 11,
+    "TailscaleIPs": ["100.101.102.103", "fd7a:115c:a1e0::6701:6667"],
+    "Online": true
+  },
+  "Health": [],
+  "MagicDNSSuffix": "tail1234.ts.net",
+  "CurrentTailnet": {
+    "Name": "dev@example.com",
+    "MagicDNSSuffix": "tail1234.ts.net",
+    "MagicDNSEnabled": true
+  },
+  "Peer": {
+    "nodekey:01": {
+      "HostName": "cachyos",
+      "DNSName": "cachyos.tail1234.ts.net.",
+      "OS": "linux",
+      "UserID": 11,
+      "TailscaleIPs": ["fd7a:115c:a1e0::5a01:102", "100.90.1.2"],
+      "Online": true
+    },
+    "nodekey:02": {
+      "HostName": "winbox",
+      "DNSName": "winbox.tail1234.ts.net.",
+      "OS": "windows",
+      "UserID": 11,
+      "TailscaleIPs": ["100.64.0.7"],
+      "Online": true
+    },
+    "nodekey:03": {
+      "HostName": "pixel",
+      "DNSName": "pixel.tail1234.ts.net.",
+      "OS": "android",
+      "UserID": 11,
+      "TailscaleIPs": ["100.64.0.8"],
+      "Online": true
+    },
+    "nodekey:04": {
+      "HostName": "old-pc",
+      "DNSName": "old-pc.tail1234.ts.net.",
+      "OS": "windows",
+      "UserID": 11,
+      "TailscaleIPs": ["100.64.0.9"],
+      "Online": false
+    },
+    "nodekey:05": {
+      "HostName": "colleague",
+      "DNSName": "colleague.tail1234.ts.net.",
+      "OS": "linux",
+      "UserID": 22,
+      "TailscaleIPs": ["100.64.0.10"],
+      "Online": true
+    },
+    "nodekey:06": {
+      "HostName": "sharee",
+      "DNSName": "",
+      "OS": "linux",
+      "UserID": 11,
+      "TailscaleIPs": ["100.64.0.11"],
+      "Online": true,
+      "ShareeNode": true
+    }
+  }
+}

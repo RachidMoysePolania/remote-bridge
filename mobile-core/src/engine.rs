@@ -15,7 +15,7 @@ use std::{
     fs,
     path::{Component, Path, PathBuf},
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     time::{Duration, UNIX_EPOCH},
@@ -29,17 +29,24 @@ use uuid::Uuid;
 const UPLOAD_CHUNK_SIZE: usize = 64 * 1024;
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CLIPBOARD_BYTES: usize = 2 * 1024 * 1024;
+/// A server that accepts the token answers well before this.
+const APPROVAL_HINT_DELAY: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Serialize, Default)]
 pub struct MobileStatus {
     pub client_connected: bool,
     pub controller_connected: bool,
+    /// The server is waiting for its user to approve this device. `disconnect` cancels the wait.
+    pub awaiting_approval: bool,
+    /// The session ended without `disconnect`, for example because the server stopped.
+    pub connection_lost: bool,
     pub target: String,
     pub fingerprint: Option<String>,
     pub last_error: Option<String>,
     pub terminal_active: bool,
     pub rdp_active: bool,
     pub screen_sharing_requested: bool,
+    pub tailscale_active: bool,
 }
 
 /// Incoming remote control input sent from the Server PC to this mobile device
@@ -132,13 +139,15 @@ pub struct MobileBridgeEngine {
     os_name: String,
     client_id: Uuid,
     status: Arc<Mutex<MobileStatus>>,
-    last_seen_fp: Arc<Mutex<Option<String>>>,
     telemetry: Arc<Mutex<SystemTelemetry>>,
     incoming_clipboard: Arc<Mutex<Option<String>>>,
     outgoing_clipboard_tx: Arc<Mutex<Option<mpsc::Sender<String>>>>,
     screen_bridge: MobileScreenBridge,
     client_stop_tx: Mutex<Option<watch::Sender<bool>>>,
     controller_link: Mutex<Option<QuicLink>>,
+    /// Connected at least once since the last `disconnect`.
+    in_session: AtomicBool,
+    cancel_approval: Notify,
     terminal: Mutex<Option<ActiveTerminal>>,
     rdp: Mutex<Option<ActiveRdp>>,
 }
@@ -175,13 +184,14 @@ impl MobileBridgeEngine {
             os_name,
             client_id,
             status,
-            last_seen_fp: Arc::new(Mutex::new(None)),
             telemetry: Arc::new(Mutex::new(SystemTelemetry::default())),
             incoming_clipboard: Arc::new(Mutex::new(None)),
             outgoing_clipboard_tx: Arc::new(Mutex::new(None)),
             screen_bridge,
             client_stop_tx: Mutex::new(None),
             controller_link: Mutex::new(None),
+            in_session: AtomicBool::new(false),
+            cancel_approval: Notify::new(),
             terminal: Mutex::new(None),
             rdp: Mutex::new(None),
         })
@@ -198,11 +208,11 @@ impl MobileBridgeEngine {
     ) -> Result<String> {
         self.disconnect();
 
-        let target_str = target.trim().to_string();
+        let mut target_str = target.trim().to_string();
         let token_opt = token
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        let fp_opt = fingerprint
+        let mut fp_opt = fingerprint
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         let known_path = self.data_dir.join("known_servers.txt");
@@ -219,7 +229,6 @@ impl MobileBridgeEngine {
                 fp_opt.clone(),
                 trust_new_cert,
                 known_path.clone(),
-                self.last_seen_fp.clone(),
             ))?;
 
             let dev = self.device_name.clone();
@@ -244,16 +253,21 @@ impl MobileBridgeEngine {
             })?;
 
             let resolved = link.resolved_target.clone();
+            let fingerprint = link.fingerprint.clone();
             if let Ok(mut g) = self.controller_link.lock() {
                 *g = Some(link);
             }
             if let Ok(mut st) = self.status.lock() {
                 st.controller_connected = true;
                 st.target = resolved.clone();
-                st.fingerprint = self.last_seen_fp.lock().ok().and_then(|g| g.clone());
+                st.fingerprint = Some(fingerprint.clone());
                 st.last_error = None;
             }
+            self.in_session.store(true, Ordering::Release);
             summary_parts.push(format!("Controller connected ({})", resolved));
+            // The client link must reach this same server, without repeating a slow fallback.
+            target_str = resolved;
+            fp_opt = Some(fingerprint);
         }
 
         // 2. Mobile Client Mode (expose phone files, clipboard, and telemetry to Server PC)
@@ -263,7 +277,6 @@ impl MobileBridgeEngine {
                 fp_opt,
                 trust_new_cert,
                 known_path,
-                self.last_seen_fp.clone(),
             ))?;
 
             let info = ClientInfo {
@@ -280,7 +293,7 @@ impl MobileBridgeEngine {
                 })?;
                 send.write_all(&reg).await?;
                 send.finish()?;
-                let reply_buf = recv.read_to_end(4096).await?;
+                let reply_buf = self.read_client_reply(&mut recv).await?;
                 let reply: ControlMessage = bincode::deserialize(&reply_buf)?;
                 match reply {
                     ControlMessage::Registered { .. } => Ok(()),
@@ -290,6 +303,7 @@ impl MobileBridgeEngine {
             })?;
 
             let resolved = link.resolved_target.clone();
+            let fingerprint = link.fingerprint.clone();
             let (stop_tx, mut stop_rx) = watch::channel(false);
             if let Ok(mut g) = self.client_stop_tx.lock() {
                 *g = Some(stop_tx);
@@ -297,9 +311,10 @@ impl MobileBridgeEngine {
             if let Ok(mut st) = self.status.lock() {
                 st.client_connected = true;
                 st.target = resolved.clone();
-                st.fingerprint = self.last_seen_fp.lock().ok().and_then(|g| g.clone());
+                st.fingerprint = Some(fingerprint.clone());
                 st.last_error = None;
             }
+            self.in_session.store(true, Ordering::Release);
 
             let shared_dir = self.shared_dir.clone();
             let telemetry = self.telemetry.clone();
@@ -343,7 +358,32 @@ impl MobileBridgeEngine {
         Ok(summary_parts.join(" • "))
     }
 
+    /// The server answers at once unless its user has to approve this device first.
+    async fn read_client_reply(&self, recv: &mut RecvStream) -> Result<Vec<u8>> {
+        let cancelled = self.cancel_approval.notified();
+        let reply = recv.read_to_end(4096);
+        tokio::pin!(reply);
+        if let Ok(reply) = tokio::time::timeout(APPROVAL_HINT_DELAY, &mut reply).await {
+            return Ok(reply?);
+        }
+        self.set_awaiting_approval(true);
+        let reply = tokio::select! {
+            reply = &mut reply => reply.map_err(Into::into),
+            _ = cancelled => Err(anyhow::anyhow!("Connection cancelled")),
+        };
+        self.set_awaiting_approval(false);
+        reply
+    }
+
+    fn set_awaiting_approval(&self, awaiting: bool) {
+        if let Ok(mut st) = self.status.lock() {
+            st.awaiting_approval = awaiting;
+        }
+    }
+
     pub fn disconnect(&self) {
+        self.in_session.store(false, Ordering::Release);
+        self.cancel_approval.notify_waiters();
         self.close_terminal();
         self.close_rdp();
         if let Ok(mut g) = self.client_stop_tx.lock() {
@@ -366,7 +406,17 @@ impl MobileBridgeEngine {
     }
 
     pub fn status(&self) -> MobileStatus {
-        self.status.lock().map(|g| g.clone()).unwrap_or_default()
+        let mut status = self.status.lock().map(|g| g.clone()).unwrap_or_default();
+        status.tailscale_active = tailnet::interface_active();
+        if let Ok(link) = self.controller_link.lock() {
+            status.controller_connected = link
+                .as_ref()
+                .is_some_and(|link| link.conn.close_reason().is_none());
+        }
+        status.connection_lost = self.in_session.load(Ordering::Acquire)
+            && !status.client_connected
+            && !status.controller_connected;
+        status
     }
 
     pub fn update_telemetry(&self, t: SystemTelemetry) {

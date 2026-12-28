@@ -6,12 +6,16 @@ import org.json.JSONObject
 data class MobileStatus(
     val clientConnected: Boolean = false,
     val controllerConnected: Boolean = false,
+    val awaitingApproval: Boolean = false,
+    val connectionLost: Boolean = false,
     val target: String = "",
     val fingerprint: String? = null,
     val lastError: String? = null,
     val terminalActive: Boolean = false,
     val rdpActive: Boolean = false,
     val screenSharingRequested: Boolean = false,
+    /** Null until the native engine has reported once. */
+    val tailscaleActive: Boolean? = null,
 )
 
 sealed class IncomingRdpInput {
@@ -148,12 +152,15 @@ object NativeBridge {
         return MobileStatus(
             clientConnected = data.optBoolean("client_connected", false),
             controllerConnected = data.optBoolean("controller_connected", false),
+            awaitingApproval = data.optBoolean("awaiting_approval", false),
+            connectionLost = data.optBoolean("connection_lost", false),
             target = data.optString("target", ""),
             fingerprint = data.optString("fingerprint").takeIf { it.isNotEmpty() && !data.isNull("fingerprint") },
             lastError = data.optString("last_error").takeIf { it.isNotEmpty() && !data.isNull("last_error") },
             terminalActive = data.optBoolean("terminal_active", false),
             rdpActive = data.optBoolean("rdp_active", false),
             screenSharingRequested = data.optBoolean("screen_sharing_requested", false),
+            tailscaleActive = data.optBoolean("tailscale_active", false),
         )
     }
 

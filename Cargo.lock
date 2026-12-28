@@ -979,6 +979,7 @@ dependencies = [
  "bincode",
  "cpal",
  "dav-server",
+ "dialer",
  "enigo",
  "hostname",
  "http-body-util",
@@ -991,6 +992,7 @@ dependencies = [
  "quinn",
  "rustls",
  "rustls-native-certs",
+ "tailnet",
  "tokio",
  "tokio-rustls",
  "uuid",
@@ -1592,6 +1594,20 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "dialer"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bincode",
+ "protocol",
+ "quinn",
+ "rcgen",
+ "rustls",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -3989,6 +4005,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bincode",
+ "dialer",
  "image",
  "jni 0.21.1",
  "protocol",
@@ -3998,6 +4015,7 @@ dependencies = [
  "rustls-native-certs",
  "serde",
  "serde_json",
+ "tailnet",
  "tokio",
  "tokio-rustls",
  "uuid",
@@ -6220,6 +6238,7 @@ dependencies = [
  "rustls-native-certs",
  "serde",
  "serde_json",
+ "tailnet",
  "tempfile",
  "tiny-skia",
  "tokio",
@@ -6633,6 +6652,15 @@ dependencies = [
  "serde",
  "slotmap",
  "smallvec",
+]
+
+[[package]]
+name = "tailnet"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

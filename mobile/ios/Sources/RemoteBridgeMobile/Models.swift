@@ -9,6 +9,10 @@ struct MobileStatus: Codable, Sendable {
     var terminal_active: Bool = false
     var rdp_active: Bool = false
     var screen_sharing_requested: Bool = false
+    /// Nil until the Rust core has reported once.
+    var tailscale_active: Bool? = nil
+    var awaiting_approval: Bool = false
+    var connection_lost: Bool = false
 }
 
 struct IncomingRdpInput: Codable, Sendable {

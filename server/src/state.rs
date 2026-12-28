@@ -1,4 +1,4 @@
-use dashmap::DashMap;
+use dashmap::{mapref::one::RefMut, DashMap};
 use gpui::RenderImage;
 use image::{Frame, RgbaImage};
 use protocol::{ClientInfo, SystemTelemetry};
@@ -212,6 +212,18 @@ pub struct ClientSession {
 }
 
 pub type ClientRegistry = Arc<DashMap<Uuid, ClientSession>>;
+
+/// The client's session, only while `conn` is still its connection. A client that reconnects gets a
+/// new session under the same ID, and work left over from the old connection must not change it.
+pub fn session_on<'a>(
+    registry: &'a ClientRegistry,
+    client_id: Uuid,
+    conn: &Connection,
+) -> Option<RefMut<'a, Uuid, ClientSession>> {
+    registry
+        .get_mut(&client_id)
+        .filter(|session| session.conn.stable_id() == conn.stable_id())
+}
 
 #[derive(Clone)]
 pub struct FramePacket {

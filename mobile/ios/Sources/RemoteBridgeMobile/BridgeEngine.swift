@@ -54,7 +54,12 @@ private final class TaskBag: @unchecked Sendable {
 @MainActor
 final class BridgeViewModel: ObservableObject {
     // Connection form
-    @Published var targetInput: String = "auto"
+    @Published var connectionMethod: ConnectionMethod
+    @Published private var addresses: [ConnectionMethod: String]
+    var addressInput: String {
+        get { addresses[connectionMethod] ?? "" }
+        set { addresses[connectionMethod] = newValue }
+    }
     @Published var tokenInput: String = ""
     @Published var fingerprintInput: String = ""
     @Published var trustNewCert: Bool = false
@@ -94,6 +99,9 @@ final class BridgeViewModel: ObservableObject {
     private var lastLocalClipboard: String = ""
 
     init() {
+        self.connectionMethod = ConnectionStore.method()
+        self.addresses = ConnectionStore.addresses()
+
         let fm = FileManager.default
         let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first
             ?? fm.temporaryDirectory
@@ -149,6 +157,11 @@ final class BridgeViewModel: ObservableObject {
                     if let json = Self.takeCString(rb_status_json(ptr)),
                        let env = try? JSONDecoder().decode(FfiEnvelope<MobileStatus>.self, from: Data(json.utf8)),
                        let st = env.data {
+                        if self.isBusy && st.awaiting_approval {
+                            self.bannerMessage = "Waiting for approval on the server. Approve this device there, or cancel and check the token."
+                        } else if st.connection_lost && !self.status.connection_lost {
+                            self.bannerMessage = "Lost the connection to the server. Tap Connect to try again."
+                        }
                         self.status = st
                     }
 
@@ -346,7 +359,11 @@ final class BridgeViewModel: ObservableObject {
             bannerMessage = "Rust mobile-core engine not initialized"
             return
         }
-        let target = targetInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let target = connectionMethod.target(for: addressInput) else {
+            bannerMessage = "Enter the server's public URL first"
+            return
+        }
+        ConnectionStore.save(method: connectionMethod, addresses: addresses)
         let token = tokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
         let fp = fingerprintInput.trimmingCharacters(in: .whitespacesAndNewlines)
         let trust = trustNewCert
@@ -354,7 +371,9 @@ final class BridgeViewModel: ObservableObject {
         let ctrlMode = enableControllerMode
 
         isBusy = true
-        bannerMessage = "Connecting to \(target)..."
+        bannerMessage = target == "auto"
+            ? "Searching for the server on this network..."
+            : "Connecting to \(target)..."
 
         let box = self.engineBox
         Task { @MainActor [weak self] in

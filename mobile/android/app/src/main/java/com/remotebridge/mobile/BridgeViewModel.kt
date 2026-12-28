@@ -32,7 +32,14 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     private var engineHandle: Long = 0L
 
     // Connection form state
-    var targetInput by mutableStateOf("auto")
+    private val connectionStore = ConnectionStore(appCtx)
+    var connectionMethod by mutableStateOf(connectionStore.method())
+    private var addresses by mutableStateOf(connectionStore.addresses())
+    var addressInput: String
+        get() = addresses[connectionMethod].orEmpty()
+        set(value) {
+            addresses = addresses + (connectionMethod to value)
+        }
     var tokenInput by mutableStateOf("")
     var fingerprintInput by mutableStateOf("")
     var trustNewCert by mutableStateOf(false)
@@ -107,6 +114,11 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
                 val accEnabled = RemoteControlAccessibilityService.isEnabled
                 val capActive = ScreenCaptureService.isCapturing
                 withContext(Dispatchers.Main) {
+                    if (isBusy && st.awaitingApproval) {
+                        bannerMessage = "Waiting for approval on the server. Approve this device there, or cancel and check the token."
+                    } else if (st.connectionLost && !status.connectionLost) {
+                        bannerMessage = "Lost the connection to the server. Tap Connect to try again."
+                    }
                     status = st
                     isAccessibilityEnabled = accEnabled
                     isScreenSharing = capActive
@@ -253,14 +265,24 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
             bannerMessage = NativeBridge.loadError ?: "Native engine unavailable"
             return
         }
+        val target = connectionMethod.target(addressInput)
+        if (target == null) {
+            bannerMessage = "Enter the server's public URL first"
+            return
+        }
+        connectionStore.save(connectionMethod, addresses)
         viewModelScope.launch(Dispatchers.IO) {
             withContext(Dispatchers.Main) {
                 isBusy = true
-                bannerMessage = "Connecting to ${targetInput.trim()}..."
+                bannerMessage = if (target == "auto") {
+                    "Searching for the server on this network..."
+                } else {
+                    "Connecting to $target..."
+                }
             }
             val raw = NativeBridge.connect(
                 handle = engineHandle,
-                target = targetInput.trim(),
+                target = target,
                 token = tokenInput.trim(),
                 fingerprint = fingerprintInput.trim(),
                 trustNewCert = trustNewCert,
