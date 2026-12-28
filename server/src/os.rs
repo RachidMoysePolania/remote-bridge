@@ -193,6 +193,8 @@ pub fn unmount_webdav_os(target: &str) -> Result<()> {
 pub struct TrayController {
     main_hwnd: Arc<AtomicIsize>,
     force_quit: Arc<AtomicBool>,
+    #[cfg(target_os = "linux")]
+    linux_tray: crate::linux_desktop::TrayIcon,
 }
 
 impl TrayController {
@@ -200,6 +202,25 @@ impl TrayController {
         Self {
             main_hwnd: Arc::new(AtomicIsize::new(0)),
             force_quit: Arc::new(AtomicBool::new(false)),
+            #[cfg(target_os = "linux")]
+            linux_tray: Default::default(),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn linux_tray(&self) -> &crate::linux_desktop::TrayIcon {
+        &self.linux_tray
+    }
+
+    /// `true` si se puede cerrar la ventana del todo porque la bandeja permite volver a abrirla.
+    pub fn can_reopen_from_tray(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.linux_tray.is_visible()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
         }
     }
 

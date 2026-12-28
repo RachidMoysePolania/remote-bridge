@@ -15,8 +15,9 @@ use crate::{
     relay::RelayManager,
     state::{
         hash_str, load_app_icon_image, ActivityLevel, ActivityLog, ClientRegistry, ClientSession,
-        ClipboardSyncHandle, PeerBridgeManager, PendingRegistry, PortForwardEntry,
-        ReverseForwardEntry, ReverseTargetMap, SettingsStore, MAX_CLIPBOARD_BYTES,
+        ClipboardSyncHandle, ListenerState, ListenerStatus, PeerBridgeManager, PendingRegistry,
+        PortForwardEntry, ReverseForwardEntry, ReverseTargetMap, SettingsStore,
+        MAX_CLIPBOARD_BYTES,
     },
     terminal::RemoteTerminalWindow,
     tls::ServerTlsIdentity,
@@ -116,6 +117,45 @@ enum ActiveTextField {
     PeerSocksPort,
 }
 
+fn listener_banner(state: &ListenerState, port: u16) -> SharedString {
+    match state {
+        ListenerState::Starting => format!("Abriendo el puerto UDP {}...", port),
+        ListenerState::Active { lan_discovery } => format!(
+            "Servidor QUIC v{} activo en 0.0.0.0:{} • {}",
+            protocol::PROTOCOL_VERSION,
+            port,
+            if *lan_discovery {
+                "Autodescubrimiento LAN :4434"
+            } else {
+                "Autodescubrimiento LAN no disponible (UDP 4434 ocupado)"
+            }
+        ),
+        ListenerState::Failed { .. } => {
+            format!("Servidor detenido: no se pudo abrir el puerto UDP {}", port)
+        }
+    }
+    .into()
+}
+
+fn listener_error_message(state: &ListenerState, port: u16) -> Option<String> {
+    let ListenerState::Failed {
+        port_in_use,
+        detail,
+    } = state
+    else {
+        return None;
+    };
+    Some(if *port_in_use {
+        format!(
+            "Otro programa ya usa el puerto UDP {port}, seguramente otra copia de Remote Bridge Server que sigue abierta. \
+             Los clientes que se conecten aparecerán en esa copia y no en esta ventana. \
+             Ciérrala y este servidor se activará solo en unos segundos."
+        )
+    } else {
+        format!("No se pudo abrir el puerto UDP {port}: {detail}. Se volverá a intentar cada pocos segundos.")
+    })
+}
+
 pub struct DashboardView {
     registry: ClientRegistry,
     pending_approvals: PendingRegistry,
@@ -129,6 +169,8 @@ pub struct DashboardView {
     tray: TrayController,
     cert_fingerprint: String,
     listen_port: u16,
+    listener_status: ListenerStatus,
+    listener_state: ListenerState,
     ui_dirty: Arc<AtomicBool>,
     selected_client: Option<Uuid>,
     peer_target_client: Option<Uuid>,
@@ -169,10 +211,12 @@ impl DashboardView {
         tray: TrayController,
         cert_fingerprint: String,
         listen_port: u16,
+        listener_status: ListenerStatus,
         ui_dirty: Arc<AtomicBool>,
         tokio_handle: tokio::runtime::Handle,
         cx: &mut Context<Self>,
     ) -> Self {
+        let listener_state = listener_status.get();
         let async_status: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let status_reader = async_status.clone();
         let app_icon = load_app_icon_image();
@@ -190,6 +234,12 @@ impl DashboardView {
                 .await;
             let keep_alive = this.update(cx, |view, cx| {
                 let mut changed = view.ui_dirty.swap(false, Ordering::AcqRel);
+                let listener_state = view.listener_status.get();
+                if view.listener_state != listener_state {
+                    view.status_banner = listener_banner(&listener_state, view.listen_port);
+                    view.listener_state = listener_state;
+                    changed = true;
+                }
                 if let Ok(mut guard) = status_reader.lock() {
                     if let Some(msg) = guard.take() {
                         view.status_banner = msg.into();
@@ -285,17 +335,14 @@ impl DashboardView {
             tray,
             cert_fingerprint,
             listen_port,
+            listener_status,
+            status_banner: listener_banner(&listener_state, listen_port),
+            listener_state,
             ui_dirty,
             selected_client: None,
             peer_target_client: None,
             tokio_handle,
             copied_tag: None,
-            status_banner: format!(
-                "Servidor QUIC v{} activo en 0.0.0.0:{} • Autodescubrimiento LAN :4434",
-                protocol::PROTOCOL_VERSION,
-                listen_port
-            )
-            .into(),
             async_status,
             app_icon,
             confirm_sleep_client: None,
@@ -1206,6 +1253,7 @@ impl DashboardView {
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let listener_failed = matches!(self.listener_state, ListenerState::Failed { .. });
         let mut clients: Vec<ClientSession> =
             self.registry.iter().map(|e| e.value().clone()).collect();
         clients.sort_by(|a, b| a.info.hostname.cmp(&b.info.hostname));
@@ -1886,7 +1934,11 @@ impl DashboardView {
                                 .border_color(rgb(0x27272a))
                                 .text_xs()
                                 .text_color(rgb(0x71717a))
-                                .child("Esperando conexiones de clientes..."),
+                                .child(if listener_failed {
+                                    "Este servidor no puede recibir clientes ahora mismo."
+                                } else {
+                                    "Esperando conexiones de clientes..."
+                                }),
                         )
                     })
                     .children(clients.into_iter().map(|client| {
@@ -2156,6 +2208,7 @@ impl DashboardView {
     }
 
     fn render_main_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let listener_error = listener_error_message(&self.listener_state, self.listen_port);
         let selected = self
             .selected_client
             .and_then(|id| self.registry.get(&id).map(|e| e.value().clone()));
@@ -2563,6 +2616,34 @@ impl DashboardView {
             .bg(rgb(0x09090b))
             .flex()
             .flex_col()
+            .when_some(listener_error, |this, message| {
+                this.child(
+                    div()
+                        .m_5()
+                        .mb_0()
+                        .p_4()
+                        .rounded_lg()
+                        .bg(rgb(0x450a0a))
+                        .border_1()
+                        .border_color(rgb(0xb91c1c))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(rgb(0xfecaca))
+                                .child("El servidor no está escuchando"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0xfca5a5))
+                                .child(message),
+                        ),
+                )
+            })
             .child(
                 div()
                     .id("main-panel-scroll")
@@ -2593,7 +2674,11 @@ impl DashboardView {
                             .w(px(7.0))
                             .h(px(7.0))
                             .rounded_full()
-                            .bg(rgb(0x22c55e)),
+                            .bg(match self.listener_state {
+                                ListenerState::Active { .. } => rgb(0x22c55e),
+                                ListenerState::Starting => rgb(0xeab308),
+                                ListenerState::Failed { .. } => rgb(0xef4444),
+                            }),
                     )
                     .child(
                         div()
