@@ -1,10 +1,10 @@
 use anyhow::Result;
+use noq::{
+    udp::{RecvMeta, Transmit},
+    AsyncUdpSocket, ClientConfig, Connection, Endpoint, EndpointConfig, TokioRuntime, UdpSender,
+};
 use protocol::relay::{
     RelayClientUrl, FRAME_DATA, FRAME_PING, FRAME_PONG, MAX_RELAY_DATAGRAM, RELAY_UPGRADE_PROTOCOL,
-};
-use quinn::{
-    udp::{RecvMeta, Transmit},
-    AsyncUdpSocket, ClientConfig, Connection, Endpoint, EndpointConfig, TokioRuntime, UdpPoller,
 };
 use rustls::pki_types::ServerName;
 use std::{
@@ -75,14 +75,19 @@ async fn read_http_status(stream: &mut (impl AsyncRead + Unpin)) -> Result<u16> 
     Ok(code)
 }
 
-struct ReadyPoller;
-impl fmt::Debug for ReadyPoller {
+struct RelayClientSender(mpsc::Sender<Vec<u8>>);
+impl fmt::Debug for RelayClientSender {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("ReadyPoller")
+        f.write_str("RelayClientSender")
     }
 }
-impl UdpPoller for ReadyPoller {
-    fn poll_writable(self: Pin<&mut Self>, _cx: &mut Context) -> Poll<io::Result<()>> {
+impl UdpSender for RelayClientSender {
+    fn poll_send(
+        self: Pin<&mut Self>,
+        transmit: &Transmit<'_>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        let _ = self.0.try_send(transmit.contents.to_vec());
         Poll::Ready(Ok(()))
     }
 }
@@ -103,17 +108,12 @@ impl fmt::Debug for RelayClientUdpSocket {
 }
 
 impl AsyncUdpSocket for RelayClientUdpSocket {
-    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
-        Box::pin(ReadyPoller)
-    }
-
-    fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
-        let _ = self.out_tx.try_send(transmit.contents.to_vec());
-        Ok(())
+    fn create_sender(&self) -> Pin<Box<dyn UdpSender>> {
+        Box::pin(RelayClientSender(self.out_tx.clone()))
     }
 
     fn poll_recv(
-        &self,
+        &mut self,
         cx: &mut Context,
         bufs: &mut [IoSliceMut<'_>],
         meta: &mut [RecvMeta],
@@ -128,13 +128,11 @@ impl AsyncUdpSocket for RelayClientUdpSocket {
                 }
                 let copy_len = data.len().min(bufs[0].len());
                 bufs[0][..copy_len].copy_from_slice(&data[..copy_len]);
-                meta[0] = RecvMeta {
-                    addr: self.remote_addr,
-                    len: copy_len,
-                    stride: copy_len,
-                    ecn: None,
-                    dst_ip: None,
-                };
+                let mut received = RecvMeta::default();
+                received.addr = self.remote_addr;
+                received.len = copy_len;
+                received.stride = copy_len;
+                meta[0] = received;
                 Poll::Ready(Ok(1))
             }
             Poll::Ready(None) => Poll::Ready(Err(io::Error::new(
@@ -269,7 +267,7 @@ pub async fn connect_over_relay(
 
     let remote_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 200, 0, 1)), 4433);
     let local_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 200, 0, 2)), 44330);
-    let socket = Arc::new(RelayClientUdpSocket {
+    let socket = Box::new(RelayClientUdpSocket {
         local_addr,
         remote_addr,
         out_tx,

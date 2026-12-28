@@ -50,7 +50,7 @@ fn main() -> Result<()> {
 
     let tls_identity = Arc::new(tls::ServerTlsIdentity::load_or_generate(data_dir.as_deref())?);
     let cert_fingerprint = tls_identity.fingerprint.clone();
-    let server_config = tls_identity.build_quinn_config()?;
+    let server_config = tls_identity.build_quic_config()?;
 
     let registry: state::ClientRegistry = Arc::new(DashMap::new());
     let pending_approvals: state::PendingRegistry = Arc::new(DashMap::new());

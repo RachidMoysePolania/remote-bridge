@@ -12,7 +12,7 @@ use protocol::{
     PowerCommand, SpecialKey, StreamRequest, SystemTelemetry, TerminalInput, TerminalOutput,
     VideoFrame, PROTOCOL_VERSION,
 };
-use quinn::{ClientConfig, Connection, Endpoint, ServerConfig};
+use noq::{ClientConfig, Connection, Endpoint, ServerConfig};
 use std::{convert::Infallible, net::SocketAddr, sync::Arc, time::Duration};
 use tempfile::TempDir;
 use tokio::{

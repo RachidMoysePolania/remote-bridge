@@ -136,7 +136,7 @@ pub fn build_client_config(
     address: &str,
     expectation: Expectation,
     pins: &PinStore,
-) -> Result<(quinn::ClientConfig, Arc<Mutex<TlsReport>>)> {
+) -> Result<(noq::ClientConfig, Arc<Mutex<TlsReport>>)> {
     let report = Arc::new(Mutex::new(TlsReport::default()));
     let provider = rustls::crypto::ring::default_provider();
     let verifier = Arc::new(PinVerifier {
@@ -152,10 +152,10 @@ pub fn build_client_config(
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
-    let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls_cfg)?;
-    let mut client_config = quinn::ClientConfig::new(Arc::new(quic_crypto));
+    let quic_crypto = noq::crypto::rustls::QuicClientConfig::try_from(tls_cfg)?;
+    let mut client_config = noq::ClientConfig::new(Arc::new(quic_crypto));
 
-    let mut transport = quinn::TransportConfig::default();
+    let mut transport = noq::TransportConfig::default();
     transport.keep_alive_interval(Some(Duration::from_secs(5)));
     transport.max_concurrent_bidi_streams(512u32.into());
     client_config.transport_config(Arc::new(transport));

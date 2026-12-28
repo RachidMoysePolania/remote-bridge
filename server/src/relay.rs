@@ -8,13 +8,13 @@ use crate::{
     tls::ServerTlsIdentity,
 };
 use anyhow::Result;
+use noq::{
+    udp::{RecvMeta, Transmit},
+    AsyncUdpSocket, Endpoint, EndpointConfig, TokioRuntime, UdpSender,
+};
 use protocol::relay::{
     slot_to_virtual_addr, virtual_addr_to_slot, RelayEndpointSpec, FRAME_DATA, FRAME_PING,
     FRAME_PONG, MAX_RELAY_DATAGRAM, RELAY_UPGRADE_PROTOCOL,
-};
-use quinn::{
-    udp::{RecvMeta, Transmit},
-    AsyncUdpSocket, Endpoint, EndpointConfig, TokioRuntime, UdpPoller,
 };
 use rustls::pki_types::ServerName;
 use std::{
@@ -251,14 +251,21 @@ async fn read_http_response(
     Ok((code, headers))
 }
 
-struct ReadyPoller;
-impl fmt::Debug for ReadyPoller {
+struct RelayHostSender(mpsc::Sender<(u32, Vec<u8>)>);
+impl fmt::Debug for RelayHostSender {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("ReadyPoller")
+        f.write_str("RelayHostSender")
     }
 }
-impl UdpPoller for ReadyPoller {
-    fn poll_writable(self: Pin<&mut Self>, _cx: &mut Context) -> Poll<io::Result<()>> {
+impl UdpSender for RelayHostSender {
+    fn poll_send(
+        self: Pin<&mut Self>,
+        transmit: &Transmit<'_>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        if let Some(slot) = virtual_addr_to_slot(transmit.destination) {
+            let _ = self.0.try_send((slot, transmit.contents.to_vec()));
+        }
         Poll::Ready(Ok(()))
     }
 }
@@ -278,19 +285,12 @@ impl fmt::Debug for RelayHostUdpSocket {
 }
 
 impl AsyncUdpSocket for RelayHostUdpSocket {
-    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
-        Box::pin(ReadyPoller)
-    }
-
-    fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
-        if let Some(slot) = virtual_addr_to_slot(transmit.destination) {
-            let _ = self.out_tx.try_send((slot, transmit.contents.to_vec()));
-        }
-        Ok(())
+    fn create_sender(&self) -> Pin<Box<dyn UdpSender>> {
+        Box::pin(RelayHostSender(self.out_tx.clone()))
     }
 
     fn poll_recv(
-        &self,
+        &mut self,
         cx: &mut Context,
         bufs: &mut [IoSliceMut<'_>],
         meta: &mut [RecvMeta],
@@ -305,13 +305,11 @@ impl AsyncUdpSocket for RelayHostUdpSocket {
                 }
                 let copy_len = data.len().min(bufs[0].len());
                 bufs[0][..copy_len].copy_from_slice(&data[..copy_len]);
-                meta[0] = RecvMeta {
-                    addr,
-                    len: copy_len,
-                    stride: copy_len,
-                    ecn: None,
-                    dst_ip: None,
-                };
+                let mut received = RecvMeta::default();
+                received.addr = addr;
+                received.len = copy_len;
+                received.stride = copy_len;
+                meta[0] = received;
                 Poll::Ready(Ok(1))
             }
             Poll::Ready(None) => Poll::Ready(Err(io::Error::new(
@@ -408,13 +406,13 @@ async fn run_relay_host_once(
     let (out_tx, mut out_rx) = mpsc::channel::<(u32, Vec<u8>)>(512);
     let (in_tx, in_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(512);
 
-    let relay_socket = Arc::new(RelayHostUdpSocket {
+    let relay_socket = Box::new(RelayHostUdpSocket {
         local_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 200, 0, 1)), 4433),
         out_tx,
         in_rx: Mutex::new(in_rx),
     });
 
-    let server_config = tls_identity.build_quinn_config()?;
+    let server_config = tls_identity.build_quic_config()?;
     let endpoint = Endpoint::new_with_abstract_socket(
         EndpointConfig::default(),
         Some(server_config),

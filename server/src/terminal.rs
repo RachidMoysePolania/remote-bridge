@@ -9,7 +9,7 @@ use gpui::{
     Window,
 };
 use protocol::{ClientInfo, StreamRequest, TerminalInput, TerminalOutput};
-use quinn::Connection;
+use noq::Connection;
 use std::{
     collections::VecDeque,
     sync::{

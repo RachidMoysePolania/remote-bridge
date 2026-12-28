@@ -12,7 +12,7 @@ use gpui::{
 };
 use image::{Frame, RgbaImage};
 use protocol::{ClientInfo, InputEvent, MouseBtn, RdpQuality, StreamRequest, VideoFrame};
-use quinn::Connection;
+use noq::Connection;
 use std::{
     collections::VecDeque,
     sync::{

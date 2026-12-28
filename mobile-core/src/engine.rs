@@ -8,7 +8,7 @@ use protocol::{
     SpecialKey, StreamRequest, SystemTelemetry, TerminalInput, TerminalOutput, VideoFrame,
     PROTOCOL_VERSION,
 };
-use quinn::{Connection, RecvStream, SendStream};
+use noq::{Connection, RecvStream, SendStream};
 use serde::Serialize;
 use std::{
     collections::VecDeque,
@@ -1459,7 +1459,7 @@ async fn handle_mobile_client_stream(
                     loop {
                         let accept_res = tokio::select! {
                             res = listener.accept() => res,
-                            _ = recv.read_chunk(1, true) => break,
+                            _ = recv.read_chunk(1) => break,
                             _ = conn.closed() => break,
                         };
                         let Ok((mut local_tcp, _)) = accept_res else {

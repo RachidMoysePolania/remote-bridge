@@ -1,5 +1,5 @@
 use anyhow::Result;
-use quinn::ServerConfig;
+use noq::ServerConfig;
 use std::{fs, path::Path, sync::Arc, time::Duration};
 
 pub struct ServerTlsIdentity {
@@ -59,14 +59,14 @@ impl ServerTlsIdentity {
         })
     }
 
-    pub fn build_quinn_config(&self) -> Result<ServerConfig> {
+    pub fn build_quic_config(&self) -> Result<ServerConfig> {
         let priv_key = rustls::pki_types::PrivatePkcs8KeyDer::from(self.key_der.clone());
         let mut server_config = ServerConfig::with_single_cert(
             vec![rustls::pki_types::CertificateDer::from(self.cert_der.clone())],
             priv_key.into(),
         )?;
 
-        let mut transport = quinn::TransportConfig::default();
+        let mut transport = noq::TransportConfig::default();
         transport.keep_alive_interval(Some(Duration::from_secs(5)));
         transport.max_concurrent_bidi_streams(512u32.into());
         server_config.transport_config(Arc::new(transport));

@@ -1,14 +1,14 @@
 use anyhow::Result;
+use noq::{
+    udp::{RecvMeta, Transmit},
+    AsyncUdpSocket, ClientConfig, Endpoint, EndpointConfig, ServerConfig, TokioRuntime, UdpSender,
+};
 use protocol::{
     relay::{
         slot_to_virtual_addr, virtual_addr_to_slot, RelayClientUrl, FRAME_DATA,
         RELAY_UPGRADE_PROTOCOL,
     },
     ClientInfo, ControlMessage, PROTOCOL_VERSION,
-};
-use quinn::{
-    udp::{RecvMeta, Transmit},
-    AsyncUdpSocket, ClientConfig, Endpoint, EndpointConfig, ServerConfig, TokioRuntime, UdpPoller,
 };
 use relay::{serve_relay, RelayConfig};
 use std::{
@@ -26,14 +26,46 @@ use tokio::{
 };
 use uuid::Uuid;
 
-struct ReadyPoller;
-impl fmt::Debug for ReadyPoller {
+fn recv_meta(addr: SocketAddr, len: usize) -> RecvMeta {
+    let mut meta = RecvMeta::default();
+    meta.addr = addr;
+    meta.len = len;
+    meta.stride = len;
+    meta
+}
+
+struct HostSender(mpsc::Sender<(u32, Vec<u8>)>);
+impl fmt::Debug for HostSender {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("ReadyPoller")
+        f.write_str("HostSender")
     }
 }
-impl UdpPoller for ReadyPoller {
-    fn poll_writable(self: Pin<&mut Self>, _cx: &mut Context) -> Poll<io::Result<()>> {
+impl UdpSender for HostSender {
+    fn poll_send(
+        self: Pin<&mut Self>,
+        transmit: &Transmit<'_>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        if let Some(slot) = virtual_addr_to_slot(transmit.destination) {
+            let _ = self.0.try_send((slot, transmit.contents.to_vec()));
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+struct ClientSender(mpsc::Sender<Vec<u8>>);
+impl fmt::Debug for ClientSender {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ClientSender")
+    }
+}
+impl UdpSender for ClientSender {
+    fn poll_send(
+        self: Pin<&mut Self>,
+        transmit: &Transmit<'_>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        let _ = self.0.try_send(transmit.contents.to_vec());
         Poll::Ready(Ok(()))
     }
 }
@@ -49,17 +81,11 @@ impl fmt::Debug for TestHostSocket {
     }
 }
 impl AsyncUdpSocket for TestHostSocket {
-    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
-        Box::pin(ReadyPoller)
-    }
-    fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
-        if let Some(slot) = virtual_addr_to_slot(transmit.destination) {
-            let _ = self.out_tx.try_send((slot, transmit.contents.to_vec()));
-        }
-        Ok(())
+    fn create_sender(&self) -> Pin<Box<dyn UdpSender>> {
+        Box::pin(HostSender(self.out_tx.clone()))
     }
     fn poll_recv(
-        &self,
+        &mut self,
         cx: &mut Context,
         bufs: &mut [IoSliceMut<'_>],
         meta: &mut [RecvMeta],
@@ -69,13 +95,7 @@ impl AsyncUdpSocket for TestHostSocket {
             Poll::Ready(Some((addr, data))) => {
                 let n = data.len().min(bufs[0].len());
                 bufs[0][..n].copy_from_slice(&data[..n]);
-                meta[0] = RecvMeta {
-                    addr,
-                    len: n,
-                    stride: n,
-                    ecn: None,
-                    dst_ip: None,
-                };
+                meta[0] = recv_meta(addr, n);
                 Poll::Ready(Ok(1))
             }
             Poll::Ready(None) => Poll::Ready(Err(io::Error::new(
@@ -102,15 +122,11 @@ impl fmt::Debug for TestClientSocket {
     }
 }
 impl AsyncUdpSocket for TestClientSocket {
-    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
-        Box::pin(ReadyPoller)
-    }
-    fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
-        let _ = self.out_tx.try_send(transmit.contents.to_vec());
-        Ok(())
+    fn create_sender(&self) -> Pin<Box<dyn UdpSender>> {
+        Box::pin(ClientSender(self.out_tx.clone()))
     }
     fn poll_recv(
-        &self,
+        &mut self,
         cx: &mut Context,
         bufs: &mut [IoSliceMut<'_>],
         meta: &mut [RecvMeta],
@@ -120,13 +136,7 @@ impl AsyncUdpSocket for TestClientSocket {
             Poll::Ready(Some(data)) => {
                 let n = data.len().min(bufs[0].len());
                 bufs[0][..n].copy_from_slice(&data[..n]);
-                meta[0] = RecvMeta {
-                    addr: self.remote_addr,
-                    len: n,
-                    stride: n,
-                    ecn: None,
-                    dst_ip: None,
-                };
+                meta[0] = recv_meta(self.remote_addr, n);
                 Poll::Ready(Ok(1))
             }
             Poll::Ready(None) => Poll::Ready(Err(io::Error::new(
@@ -261,7 +271,7 @@ async fn test_quic_end_to_end_over_public_relay() -> Result<()> {
     let server_ep = Endpoint::new_with_abstract_socket(
         EndpointConfig::default(),
         Some(server_config),
-        Arc::new(TestHostSocket {
+        Box::new(TestHostSocket {
             local_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 200, 0, 1)), 4433),
             out_tx: h_out_tx,
             in_rx: Mutex::new(h_in_rx),
@@ -348,7 +358,7 @@ async fn test_quic_end_to_end_over_public_relay() -> Result<()> {
     let client_ep = Endpoint::new_with_abstract_socket(
         EndpointConfig::default(),
         None,
-        Arc::new(TestClientSocket {
+        Box::new(TestClientSocket {
             local_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 200, 0, 2)), 44330),
             remote_addr,
             out_tx: c_out_tx,

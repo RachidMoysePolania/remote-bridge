@@ -5,7 +5,7 @@ use protocol::{
     RemoteClientSummary, StreamRequest, SystemTelemetry, TerminalInput, TerminalOutput, VideoFrame,
     PROTOCOL_VERSION,
 };
-use quinn::{Endpoint, ServerConfig};
+use noq::{Endpoint, ServerConfig};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use uuid::Uuid;
@@ -21,7 +21,7 @@ fn make_test_server_endpoint() -> (Endpoint, SocketAddr, String) {
         .with_no_client_auth()
         .with_single_cert(vec![cert_der], key_der)
         .unwrap();
-    let server_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
+    let server_crypto = noq::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
     let server_cfg = ServerConfig::with_crypto(Arc::new(server_crypto));
 
     let ep = Endpoint::server(server_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();

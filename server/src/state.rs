@@ -2,7 +2,7 @@ use dashmap::{mapref::one::RefMut, DashMap};
 use gpui::RenderImage;
 use image::{Frame, RgbaImage};
 use protocol::{ClientInfo, SystemTelemetry};
-use quinn::Connection;
+use noq::Connection;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
