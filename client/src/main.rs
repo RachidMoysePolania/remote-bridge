@@ -24,13 +24,13 @@ use hyper_util::{
     server::conn::auto::Builder,
 };
 use image::codecs::jpeg::JpegEncoder;
+use noq::{Connection, Endpoint, RecvStream, SendStream};
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use protocol::{
     AudioPacket, CameraPacket, ClientInfo, ControlMessage, DirtyTile, InputEvent, MouseBtn,
     RdpQuality, RemoteShortcut, SpecialKey, StreamRequest, TerminalInput, TerminalOutput,
     VideoFrame, PROTOCOL_VERSION,
 };
-use quinn::{Connection, Endpoint, RecvStream, SendStream};
 use std::{
     collections::VecDeque,
     convert::Infallible,
@@ -1112,7 +1112,7 @@ async fn handle_remote_desktop(
             let start = Instant::now();
             let desired_idx = requested_monitor.load(Ordering::Acquire);
             let q_code = quality_code.load(Ordering::Acquire);
-            let rtt_ms = conn.rtt().as_millis();
+            let rtt_ms = conn.rtt(noq::PathId::ZERO).unwrap_or_default().as_millis();
             let (max_w, jpeg_quality, active_interval) = quality_params(q_code, rtt_ms);
 
             if active_monitor.is_none() || active_mon_idx != desired_idx {
@@ -1298,7 +1298,7 @@ async fn handle_remote_desktop(
                                     send.write_all(&encoded_buf).await
                                 } => res,
                                 _ = cap_shutdown_rx.changed() => {
-                                    Err(quinn::WriteError::ClosedStream)
+                                    Err(noq::WriteError::ClosedStream)
                                 }
                             }
                         });

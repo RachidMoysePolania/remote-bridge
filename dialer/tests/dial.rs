@@ -3,8 +3,8 @@
 #![cfg(any(target_os = "linux", windows))]
 
 use dialer::{DialError, DialRequest, Dialed, Dialer, PinStore, Target, Trust, Via};
+use noq::{Endpoint, ServerConfig};
 use protocol::{LanDiscoveryReply, DISCOVERY_MAGIC};
-use quinn::{Endpoint, ServerConfig};
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use std::{
     net::{IpAddr, SocketAddr, UdpSocket},
@@ -264,6 +264,107 @@ async fn an_explicit_fingerprint_applies_to_automatic_search() {
     };
     let link = lab.dialer.dial(&lab.endpoint, &req, &|_| {}).await.unwrap();
     assert_eq!(link.address, b.to_string());
+}
+
+/// A v0.4.6 server still speaks quinn. The upgraded dialer has to reach it and keep the pin.
+fn serve_quinn(id: &Identity, ip: &str) -> SocketAddr {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let cfg = quinn::ServerConfig::with_single_cert(
+        vec![id.cert.clone()],
+        PrivatePkcs8KeyDer::from(id.key.clone()).into(),
+    )
+    .unwrap();
+    let ep = quinn::Endpoint::server(cfg, format!("{ip}:0").parse().unwrap()).unwrap();
+    let addr = ep.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Some(incoming) = ep.accept().await {
+            tokio::spawn(async move {
+                let Ok(conn) = incoming.await else { return };
+                while conn.accept_bi().await.is_ok() {}
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn a_quinn_server_is_reached_and_its_pin_is_reused() {
+    let lab = Lab::new(&[], &[]);
+    let id = identity();
+    let addr = serve_quinn(&id, "127.0.0.1");
+    let key = addr.to_string();
+
+    let first = lab
+        .dial(Target::Address(key.parse().unwrap()), Trust::NewServer)
+        .await
+        .unwrap();
+    assert_eq!(first.fingerprint, id.fp);
+    assert_eq!(lab.dialer.pins.get(&key), Some(id.fp.clone()));
+
+    let again = lab.address(&key).await.unwrap();
+    assert_eq!(again.fingerprint, id.fp);
+    assert_eq!(again.pin, dialer::PinChange::Unchanged);
+}
+
+#[tokio::test]
+async fn a_quinn_client_still_reaches_the_upgraded_server() {
+    let id = identity();
+    let (addr, _) = serve(&id, "127.0.0.1");
+
+    let mut tls = rustls::ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptAny))
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![];
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(
+        quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap(),
+    )));
+    let conn = endpoint.connect(addr, "localhost").unwrap().await.unwrap();
+    let (mut send, _recv) = conn.open_bi().await.unwrap();
+    send.write_all(b"ping").await.unwrap();
+    send.finish().unwrap();
+    conn.close(0u32.into(), b"done");
+}
+
+#[derive(Debug)]
+struct AcceptAny;
+
+impl rustls::client::danger::ServerCertVerifier for AcceptAny {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
 }
 
 #[tokio::test]

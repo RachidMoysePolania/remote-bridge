@@ -23,7 +23,7 @@ use protocol::{
     LanDiscoveryReply, PeerBridgeKind, RemoteClientSummary, StreamRequest, SystemTelemetry,
     DISCOVERY_MAGIC, DISCOVERY_PORT, PROTOCOL_VERSION,
 };
-use quinn::Connection;
+use noq::Connection;
 use std::{
     collections::VecDeque,
     net::SocketAddr,
@@ -41,7 +41,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
-pub async fn send_stream_header(send: &mut quinn::SendStream, req: &StreamRequest) -> Result<()> {
+pub async fn send_stream_header(send: &mut noq::SendStream, req: &StreamRequest) -> Result<()> {
     let encoded = bincode::serialize(req)?;
     let len = (encoded.len() as u32).to_be_bytes();
     send.write_all(&len).await?;
@@ -53,15 +53,15 @@ pub const LISTENER_RETRY_INTERVAL: Duration = Duration::from_secs(3);
 
 /// Abre el puerto QUIC. Si está ocupado lo publica en `status` y reintenta hasta conseguirlo.
 pub async fn bind_quic_endpoint(
-    server_config: quinn::ServerConfig,
+    server_config: noq::ServerConfig,
     listen_port: u16,
     status: &ListenerStatus,
     activity: &ActivityLog,
     retry_interval: Duration,
-) -> quinn::Endpoint {
+) -> noq::Endpoint {
     let addr: SocketAddr = ([0, 0, 0, 0], listen_port).into();
     loop {
-        match quinn::Endpoint::server(server_config.clone(), addr) {
+        match noq::Endpoint::server(server_config.clone(), addr) {
             Ok(endpoint) => return endpoint,
             Err(e) => {
                 let failed = ListenerState::Failed {
@@ -309,7 +309,7 @@ pub async fn handle_client_session(
             socks_shutdown,
             webdav_addr,
             mounted_target: None,
-            rtt_ms: conn.rtt().as_millis(),
+            rtt_ms: conn.rtt(noq::PathId::ZERO).unwrap_or_default().as_millis(),
             cam_shutdown: None,
             mic_shutdown: None,
             telemetry: None,
@@ -324,7 +324,14 @@ pub async fn handle_client_session(
     }
     activity.push(
         ActivityLevel::Success,
-        format!("Cliente conectado: {} ({})", hostname, conn.remote_address()),
+        format!(
+            "Cliente conectado: {} ({})",
+            hostname,
+            conn.path(noq::PathId::ZERO)
+                .and_then(|path| path.remote_address().ok())
+                .map(|addr| addr.to_string())
+                .unwrap_or_else(|| "desconocida".into())
+        ),
     );
     ui_dirty.store(true, Ordering::Release);
 
@@ -352,7 +359,7 @@ pub async fn handle_client_session(
         loop {
             tokio::time::sleep(Duration::from_secs(2)).await;
             if let Some(mut entry) = session_on(&reg_rtt, client_id, &conn_rtt) {
-                let new_rtt = conn_rtt.rtt().as_millis();
+                let new_rtt = conn_rtt.rtt(noq::PathId::ZERO).unwrap_or_default().as_millis();
                 if entry.rtt_ms != new_rtt {
                     entry.rtt_ms = new_rtt;
                     dirty_rtt.store(true, Ordering::Release);
@@ -525,7 +532,7 @@ pub async fn handle_client_session(
 #[allow(clippy::too_many_arguments)]
 async fn handle_controller_session(
     conn: Connection,
-    mut send: quinn::SendStream,
+    mut send: noq::SendStream,
     protocol_version: u32,
     device_name: String,
     os: String,
@@ -600,7 +607,7 @@ async fn handle_controller_session(
 }
 
 async fn write_controller_response(
-    send: &mut quinn::SendStream,
+    send: &mut noq::SendStream,
     resp: &ControllerResponse,
 ) -> Result<()> {
     let encoded = bincode::serialize(resp)?;
@@ -612,8 +619,8 @@ async fn write_controller_response(
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_controller_request(
-    mut send: quinn::SendStream,
-    mut recv: quinn::RecvStream,
+    mut send: noq::SendStream,
+    mut recv: noq::RecvStream,
     registry: ClientRegistry,
     reverse_targets: ReverseTargetMap,
     peer_bridges: PeerBridgeManager,
@@ -1047,7 +1054,7 @@ pub async fn start_reverse_port_forward(
         tokio::select! {
             _ = stop_rx.changed() => {},
             _ = conn.closed() => {},
-            _ = recv.read_chunk(1, true) => {},
+            _ = recv.read_chunk(1) => {},
         }
         reverse_targets.remove(&tunnel_id);
         let _ = send.finish();
@@ -1277,7 +1284,7 @@ pub async fn start_peer_port_forward(
         tokio::select! {
             _ = stop_rx.changed() => {},
             _ = listen_conn.closed() => {},
-            _ = recv.read_chunk(1, true) => {},
+            _ = recv.read_chunk(1) => {},
         }
         rev_cleanup.remove(&bridge_id);
         pb_cleanup.entries.remove(&bridge_id);
@@ -1371,7 +1378,7 @@ pub async fn start_peer_socks_proxy(
         tokio::select! {
             _ = stop_rx.changed() => {},
             _ = listen_conn.closed() => {},
-            _ = recv.read_chunk(1, true) => {},
+            _ = recv.read_chunk(1) => {},
         }
         rev_cleanup.remove(&bridge_id);
         pb_cleanup.entries.remove(&bridge_id);
@@ -2148,7 +2155,7 @@ mod mesh_tests {
     use crate::tls::ServerTlsIdentity;
     use dashmap::DashMap;
     use protocol::{ClientInfo, FileEntry, VideoFrame};
-    use quinn::Endpoint;
+    use noq::Endpoint;
     use rustls::pki_types::CertificateDer;
 
     #[derive(Debug)]
@@ -2205,8 +2212,8 @@ mod mesh_tests {
             .with_custom_certificate_verifier(Arc::new(TrustPinned(cert_der)))
             .with_no_client_auth();
         tls.alpn_protocols = vec![];
-        let qcfg = quinn::ClientConfig::new(Arc::new(
-            quinn::crypto::rustls::QuicClientConfig::try_from(tls)?,
+        let qcfg = noq::ClientConfig::new(Arc::new(
+            noq::crypto::rustls::QuicClientConfig::try_from(tls)?,
         ));
         let mut ep = Endpoint::client("127.0.0.1:0".parse()?)?;
         ep.set_default_client_config(qcfg);
@@ -2305,7 +2312,7 @@ mod mesh_tests {
                             loop {
                                 let acc = tokio::select! {
                                     res = listener.accept() => res,
-                                    _ = r.read_chunk(1, true) => break,
+                                    _ = r.read_chunk(1) => break,
                                 };
                                 let Ok((mut tcp, _)) = acc else { break };
                                 let c2 = c_inner.clone();
@@ -2338,7 +2345,7 @@ mod mesh_tests {
                             let enc = bincode::serialize(&frame).unwrap();
                             let _ = s.write_all(&(enc.len() as u32).to_be_bytes()).await;
                             let _ = s.write_all(&enc).await;
-                            let _ = r.read_chunk(1, true).await;
+                            let _ = r.read_chunk(1).await;
                         }
                         StreamRequest::FileList { .. } => {
                             let resp = FileListResponse::Ok {
@@ -2369,7 +2376,7 @@ mod mesh_tests {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let tmp = tempfile::TempDir::new()?;
         let tls_id = Arc::new(ServerTlsIdentity::load_or_generate(Some(tmp.path()))?);
-        let server_cfg = tls_id.build_quinn_config()?;
+        let server_cfg = tls_id.build_quic_config()?;
         let ep = Endpoint::server(server_cfg, "127.0.0.1:0".parse()?)?;
         let server_addr = ep.local_addr()?;
 
@@ -2573,7 +2580,7 @@ mod mesh_tests {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let tmp = tempfile::TempDir::new()?;
         let tls_id = ServerTlsIdentity::load_or_generate(Some(tmp.path()))?;
-        let ep = Endpoint::server(tls_id.build_quinn_config()?, "127.0.0.1:0".parse()?)?;
+        let ep = Endpoint::server(tls_id.build_quic_config()?, "127.0.0.1:0".parse()?)?;
         let addr = ep.local_addr()?;
         let registry: ClientRegistry = Arc::new(DashMap::new());
         let pending: PendingRegistry = Arc::new(DashMap::new());
@@ -2609,7 +2616,7 @@ mod mesh_tests {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(tls_id.cert_der.clone().into())?;
         let mut endpoint = Endpoint::client("127.0.0.1:0".parse()?)?;
-        endpoint.set_default_client_config(quinn::ClientConfig::with_root_certificates(Arc::new(
+        endpoint.set_default_client_config(noq::ClientConfig::with_root_certificates(Arc::new(
             roots,
         ))?);
         let register = |id: Uuid, token: String| {
@@ -2748,7 +2755,7 @@ mod mesh_tests {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let dir = tempfile::tempdir()?;
         let config = crate::tls::ServerTlsIdentity::load_or_generate(Some(dir.path()))?
-            .build_quinn_config()?;
+            .build_quic_config()?;
         let other_server = std::net::UdpSocket::bind("0.0.0.0:0")?;
         let port = other_server.local_addr()?.port();
         let dirty = Arc::new(AtomicBool::new(false));

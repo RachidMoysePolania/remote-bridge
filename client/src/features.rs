@@ -4,7 +4,7 @@ use protocol::{
     AudioPacket, ClientStreamRequest, ClipboardMessage, FileDownloadMeta, FileEntry,
     FileListResponse, FileUploadAck, PowerCommand, SystemTelemetry,
 };
-use quinn::{Connection, RecvStream, SendStream};
+use noq::{Connection, RecvStream, SendStream};
 use std::{
     path::{Component, Path, PathBuf},
     sync::{
@@ -236,7 +236,7 @@ pub async fn handle_telemetry(
     loop {
         tokio::select! {
             _ = interval.tick() => {}
-            _ = recv.read_chunk(1, true) => break,
+            _ = recv.read_chunk(1) => break,
         }
 
         let root_clone = webdav_root.clone();
@@ -1072,7 +1072,7 @@ pub async fn handle_reverse_port_forward(
     loop {
         let accept_res = tokio::select! {
             res = listener.accept() => res,
-            _ = recv.read_chunk(1, true) => break,
+            _ = recv.read_chunk(1) => break,
             _ = conn.closed() => break,
         };
         let Ok((mut tcp_socket, _)) = accept_res else {
@@ -1183,7 +1183,7 @@ pub async fn handle_remote_audio(mut send: SendStream, mut recv: RecvStream) -> 
                 Some(p) => p,
                 None => break,
             },
-            _ = recv.read_chunk(1, true) => break,
+            _ = recv.read_chunk(1) => break,
         };
         let Ok(encoded) = bincode::serialize(&pkt) else {
             continue;

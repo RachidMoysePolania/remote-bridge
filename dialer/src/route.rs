@@ -4,8 +4,8 @@ use crate::{
     pins::{normalize_fingerprint, PinStore},
     tls::{build_client_config, Expectation, PinChange, TlsReport},
 };
+use noq::{Connection, Endpoint};
 use protocol::DISCOVERY_PORT;
-use quinn::{Connection, Endpoint};
 use std::{
     collections::HashSet,
     fmt,

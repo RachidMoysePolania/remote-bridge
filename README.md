@@ -345,7 +345,7 @@ Both mobile apps support **dual modes** simultaneously:
 
 ## Security Notes
 
-- Transport encryption uses **QUIC / TLS 1.3** (`quinn` + `rustls`) with per-installation runtime certificates (`server_cert.der` / `server_key.der`) and **client TOFU SHA-256 pinning** (`known_servers.txt`).
+- Transport encryption uses **QUIC / TLS 1.3** (`noq` + `rustls`) with per-installation runtime certificates (`server_cert.der` / `server_key.der`) and **client TOFU SHA-256 pinning** (`known_servers.txt`).
 - Pairing tokens can be rotated anytime via the **Nuevo** button in the sidebar, and individual clients can be revoked permanently via **Revocar**.
 - The pairing token is sent only after the server's certificate matches the pinned fingerprint. See [How the client picks an address](#how-the-client-picks-an-address).
 - Only expose UDP ports `4433` and `4434` on trusted networks (Tailscale, LAN, WireGuard, etc.).

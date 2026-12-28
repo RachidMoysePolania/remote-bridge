@@ -13,7 +13,7 @@ use protocol::{
     ClientInfo, DirtyTile, InputEvent, MouseBtn, RdpQuality, RemoteShortcut, SpecialKey,
     StreamRequest, VideoFrame,
 };
-use quinn::Connection;
+use noq::Connection;
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicU32, Ordering},

@@ -10,7 +10,7 @@ use gpui::{
     div, prelude::*, px, rgb, Context, IntoElement, PathPromptOptions, Render, SharedString, Window,
 };
 use protocol::{ClientInfo, FileEntry, FileListResponse};
-use quinn::Connection;
+use noq::Connection;
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
