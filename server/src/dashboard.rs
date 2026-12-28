@@ -15,8 +15,9 @@ use crate::{
     relay::RelayManager,
     state::{
         hash_str, load_app_icon_image, ActivityLevel, ActivityLog, ClientRegistry, ClientSession,
-        ClipboardSyncHandle, ListenerState, ListenerStatus, PeerBridgeManager, PendingRegistry, PortForwardEntry,
-        ReverseForwardEntry, ReverseTargetMap, SettingsStore, MAX_CLIPBOARD_BYTES,
+        ClipboardSyncHandle, ListenerState, ListenerStatus, PeerBridgeManager, PendingRegistry,
+        PortForwardEntry, ReverseForwardEntry, ReverseTargetMap, SettingsStore,
+        MAX_CLIPBOARD_BYTES,
     },
     terminal::RemoteTerminalWindow,
     tls::ServerTlsIdentity,
