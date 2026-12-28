@@ -12,6 +12,8 @@ data class MobileStatus(
     val terminalActive: Boolean = false,
     val rdpActive: Boolean = false,
     val screenSharingRequested: Boolean = false,
+    /** Null until the native engine has reported once. */
+    val tailscaleActive: Boolean? = null,
 )
 
 sealed class IncomingRdpInput {
@@ -154,6 +156,7 @@ object NativeBridge {
             terminalActive = data.optBoolean("terminal_active", false),
             rdpActive = data.optBoolean("rdp_active", false),
             screenSharingRequested = data.optBoolean("screen_sharing_requested", false),
+            tailscaleActive = data.optBoolean("tailscale_active", false),
         )
     }
 

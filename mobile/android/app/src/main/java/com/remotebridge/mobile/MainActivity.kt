@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.media.projection.MediaProjectionManager
+import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
@@ -20,6 +21,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
@@ -35,6 +37,7 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -144,7 +147,7 @@ fun RemoteBridgeMobileRoot(vm: BridgeViewModel = viewModel()) {
                         text = msg,
                         fontSize = 12.sp,
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                        maxLines = 2,
+                        maxLines = 6,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
@@ -176,6 +179,53 @@ fun RemoteBridgeMobileRoot(vm: BridgeViewModel = viewModel()) {
     }
 }
 
+private const val TAILSCALE_PACKAGE = "com.tailscale.ipn"
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ConnectionMethodPicker(vm: BridgeViewModel) {
+    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+        ConnectionMethod.entries.forEachIndexed { index, method ->
+            SegmentedButton(
+                selected = vm.connectionMethod == method,
+                onClick = { vm.connectionMethod = method },
+                shape = SegmentedButtonDefaults.itemShape(index, ConnectionMethod.entries.size),
+                label = { Text(method.label, maxLines = 1) },
+            )
+        }
+    }
+}
+
+@Composable
+private fun TailscaleOffCard() {
+    val context = LocalContext.current
+    val launchIntent = context.packageManager.getLaunchIntentForPackage(TAILSCALE_PACKAGE)
+    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Tailscale is off on this phone", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+            Text(
+                if (launchIntent != null) {
+                    "Open Tailscale and turn it on, using the same account as the server. A server you " +
+                        "already paired is still found on this Wi-Fi."
+                } else {
+                    "Install Tailscale and sign in with the same account as the server. Without it, use " +
+                        "Local on the same Wi-Fi, or a public URL."
+                },
+                fontSize = 12.sp,
+                color = Color(0xFFA1A1AA),
+            )
+            Button(onClick = {
+                val store = Uri.parse("https://play.google.com/store/apps/details?id=$TAILSCALE_PACKAGE")
+                runCatching {
+                    context.startActivity(launchIntent ?: Intent(Intent.ACTION_VIEW, store))
+                }
+            }) {
+                Text(if (launchIntent != null) "Open Tailscale" else "Get Tailscale")
+            }
+        }
+    }
+}
+
 @Composable
 private fun ConnectScreen(vm: BridgeViewModel) {
     val context = LocalContext.current
@@ -198,17 +248,22 @@ private fun ConnectScreen(vm: BridgeViewModel) {
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Text("Server Connection", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
-        Text(
-            "Enter a Global Relay URL (https://xxxx.relay.domain), direct IP:PORT (192.168.1.50:4433), or 'auto' for LAN discovery.",
-            fontSize = 12.sp,
-            color = Color(0xFFA1A1AA),
-        )
+        ConnectionMethodPicker(vm)
+
+        if (vm.connectionMethod == ConnectionMethod.Tailscale && vm.status.tailscaleActive == false) {
+            TailscaleOffCard()
+        }
 
         OutlinedTextField(
-            value = vm.targetInput,
-            onValueChange = { vm.targetInput = it },
-            label = { Text("Server Target / Relay URL") },
+            value = vm.addressInput,
+            onValueChange = { vm.addressInput = it },
+            label = { Text(vm.connectionMethod.fieldLabel) },
+            supportingText = { Text(vm.connectionMethod.help) },
             singleLine = true,
+            keyboardOptions = KeyboardOptions(
+                keyboardType = KeyboardType.Uri,
+                autoCorrectEnabled = false,
+            ),
             modifier = Modifier.fillMaxWidth(),
         )
 
@@ -216,6 +271,7 @@ private fun ConnectScreen(vm: BridgeViewModel) {
             value = vm.tokenInput,
             onValueChange = { vm.tokenInput = it },
             label = { Text("Auth Token (required for Controller Mode)") },
+            supportingText = { Text("Not saved on this phone. Enter it again after restarting the app.") },
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
         )
@@ -271,7 +327,7 @@ private fun ConnectScreen(vm: BridgeViewModel) {
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("Trust rotated server certificate", fontSize = 13.sp)
+                    Text("Trust new or changed certificate", fontSize = 13.sp)
                     Checkbox(checked = vm.trustNewCert, onCheckedChange = { vm.trustNewCert = it })
                 }
             }

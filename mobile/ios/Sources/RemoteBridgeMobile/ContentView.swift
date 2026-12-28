@@ -20,7 +20,7 @@ struct ContentView: View {
                     HStack {
                         Text(msg)
                             .font(.caption)
-                            .lineLimit(2)
+                            .lineLimit(6)
                             .foregroundStyle(.white)
                         Spacer()
                     }
@@ -85,20 +85,52 @@ struct ContentView: View {
     }
 }
 
+private struct TailscaleOffNotice: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("Tailscale is off on this device", systemImage: "exclamationmark.triangle")
+                .font(.subheadline.weight(.semibold))
+            Text("Install or open Tailscale and turn it on, using the same account as the server. A server you already paired is still found on this Wi-Fi.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            // Tailscale has no supported URL scheme; its App Store page offers Open or Get.
+            Link("Tailscale on the App Store", destination: URL(string: "https://apps.apple.com/app/tailscale/id1470499037")!)
+                .font(.caption)
+        }
+    }
+}
+
 private struct ConnectTabView: View {
     @ObservedObject var vm: BridgeViewModel
 
     var body: some View {
         NavigationStack {
             Form {
-                Section("Server Target") {
-                    TextField("https://xxxx.relay.domain or IP:4433 or auto", text: $vm.targetInput)
+                Section {
+                    Picker("Connect with", selection: $vm.connectionMethod) {
+                        ForEach(ConnectionMethod.allCases) { method in
+                            Text(method.label).tag(method)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    if vm.connectionMethod == .tailscale && vm.status.tailscale_active == false {
+                        TailscaleOffNotice()
+                    }
+
+                    TextField(vm.connectionMethod.fieldLabel, text: $vm.addressInput)
                         .autocorrectionDisabled()
                         #if os(iOS)
                         .textInputAutocapitalization(.never)
                         .keyboardType(.URL)
                         #endif
+                } header: {
+                    Text("Server")
+                } footer: {
+                    Text(vm.connectionMethod.help)
+                }
 
+                Section {
                     TextField("Auth Token (required for Controller Mode)", text: $vm.tokenInput)
                         .autocorrectionDisabled()
                         #if os(iOS)
@@ -110,6 +142,10 @@ private struct ConnectTabView: View {
                         #if os(iOS)
                         .textInputAutocapitalization(.never)
                         #endif
+                } header: {
+                    Text("Pairing")
+                } footer: {
+                    Text("The token is not saved on this device. Enter it again after restarting the app.")
                 }
 
                 Section("Operating Modes") {
@@ -123,7 +159,7 @@ private struct ConnectTabView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
 
-                    Toggle("Trust Rotated Server Certificate", isOn: $vm.trustNewCert)
+                    Toggle("Trust new or changed certificate", isOn: $vm.trustNewCert)
                 }
 
                 Section {
