@@ -52,7 +52,7 @@ Clients connect outbound to the server over **QUIC (`UDP :4433`)** using **Proto
 | **QUIC File Explorer & WebDAV Mount** | Dedicated **Explorador QUIC** window to browse remote folders, **upload**, and **download** arbitrarily large files directly over QUIC (64 KB streaming with live `%` progress, bypassing Windows WebDAV's 50 MB limit in both directions), alongside native WebDAV drive mounting (`net use Z:`, `mount_webdav`, `gio mount`). |
 | **Bidirectional Clipboard Sync** | Per-client **ON/OFF switch** syncing text clipboards (`CF_UNICODETEXT`, `pbcopy`/`pbpaste`, `wl-copy`/`xclip`) with FNV-1a deduplication to prevent loops. |
 | **Live Telemetry & Power Controls** | Real-time client **CPU %, RAM, free Disk, and Battery % / charging** every 3s, plus **Bloquear Pantalla**, **Despertar Pantalla**, and 2-click confirmed **Suspender Equipo**. |
-| **System Tray, Settings & Audit Log** | Native Windows System Tray icon (minimize-to-tray on window close keeps the server, clients, mounts, and tunnels alive), persistent `settings.json` (`Bandeja`, `Auto-SOCKS`, `Auto-Clip`), and a collapsible timestamped **Registro de Actividad** audit drawer. |
+| **System Tray, Settings & Audit Log** | System tray icon on Windows and Linux (minimize-to-tray on window close keeps the server, clients, mounts, and tunnels alive), persistent `settings.json` (`Bandeja`, `Auto-SOCKS`, `Auto-Clip`), and a collapsible timestamped **Registro de Actividad** audit drawer. |
 | **Virtual Peripherals** | Stream the server's webcam (`nokhwa`) and microphone (`cpal`) to the client with clean hardware/thread release when toggled OFF. |
 
 ---
@@ -85,6 +85,7 @@ remote-bridge/
 │   │   ├── tls.rs                   # Runtime TLS 1.3 cert generation (`rcgen`) & SHA-256 fingerprint
 │   │   ├── state.rs                 # Shared session types, ActivityLog audit trail, SettingsStore JSON
 │   │   ├── os.rs                    # WebDAV mount/unmount, OS launchers, native Windows System Tray
+│   │   ├── linux_desktop.rs         # Linux tray icon (StatusNotifierItem), single instance, terminal detach
 │   │   ├── net.rs                   # QUIC sessions, LAN discovery beacon, SOCKS5, direct/reverse fwd, QUIC files, audio/cam
 │   │   ├── dashboard.rs             # GPUI multi-client dashboard, custom/reverse forwarding UI, audit drawer
 │   │   ├── tailnet_card.rs          # Sidebar card with the Tailscale and LAN addresses to copy
@@ -135,20 +136,31 @@ Outputs:
 ./target/release/server
 ```
 
-Linux release archive (`remote-bridge-server-linux-x64.tar.gz`):
+#### Linux desktop app
+
+Install the release archive (`remote-bridge-server-linux-x64.tar.gz`) for your user. It does not need root:
 
 ```bash
-tar -xzf remote-bridge-server-linux-x64.tar.gz
-chmod +x server
-./server
+mkdir -p remote-bridge-server
+tar -xzf remote-bridge-server-linux-x64.tar.gz -C remote-bridge-server
+./remote-bridge-server/install.sh
 ```
 
-Run it from a graphical Wayland or X11 session. The server is a desktop window; it has no `--help` flag. On Arch / CachyOS, install the runtime library `alsa-lib` if `./server` reports that `libasound.so.2` is missing.
+Then open **Remote Bridge Server** from the application menu. The installer adds `~/.local/bin/remote-bridge-server`, its icon and a menu entry. Run it again with a newer archive to update, then quit and reopen the server. Remove it with `~/.local/bin/remote-bridge-server-uninstall`; your token, certificate and settings in `~/.local/share/remote-bridge/` are kept.
+
+- **Tray icon:** closing the window with **Bandeja** on keeps the server and its clients running. Reopen it by clicking the tray icon or with **Abrir Remote Bridge** in its menu; **Salir del Servidor** quits.
+- **Desktops without a tray** (for example GNOME without the AppIndicator extension): closing the window minimizes it instead. Opening the app again from the menu also brings the window back.
+- **Single instance:** opening the app again shows the window that is already running.
+- **Port in use:** if another program holds the UDP port, the window says so and the server starts listening once the port is free. Versions up to v0.4.5 could leave a `server` process running; find it with `ss -ulnp | grep 4433`.
+
+You need a graphical Wayland or X11 session. On Arch / CachyOS, install `alsa-lib` if the server does not start because `libasound.so.2` is missing. If a notification says it `Failed to create surface`, install the Vulkan driver for your GPU (`vulkan-radeon`, `vulkan-intel` or `nvidia-utils`). You can also run `./server` from the extracted folder without installing it.
+
+#### All platforms
 
 - Automatically generates a unique runtime TLS 1.3 certificate and pairing token stored in the OS app-data folder (`%LOCALAPPDATA%\RemoteBridge\` on Windows, `~/.local/share/remote-bridge/` on Linux).
 - Listens on **`0.0.0.0:4433` (UDP)** for QUIC clients and **`0.0.0.0:4434` (UDP)** for auto-discovery over Tailscale and the LAN.
 - Shows this computer's addresses under **DIRECCIÓN DE ESTE SERVIDOR**, with the Tailscale one first, or says why Tailscale is not available.
-- Closing the window minimizes to the Windows System Tray when **Bandeja** is active; use **Salir** (in the sidebar or tray right-click menu) to shut down cleanly.
+- Closing the window minimizes to the system tray (Windows and Linux) when **Bandeja** is active; use **Salir** (in the sidebar or tray right-click menu) to shut down cleanly.
 
 ### Running the Client
 

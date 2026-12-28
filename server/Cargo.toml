@@ -27,6 +27,13 @@ gpui = { git = "https://github.com/zed-industries/zed", features = ["font-kit"] 
 # Linux windows need the Wayland and X11 backends. gpui_platform does not enable them by default.
 gpui_platform = { git = "https://github.com/zed-industries/zed", features = ["font-kit", "wayland", "x11"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Keep `async-io`: ksni's default `tokio` feature would switch the zbus copy that GPUI also uses
+# to tokio, and GPUI calls it outside a tokio runtime.
+ksni = { version = "0.3.9", default-features = false, features = ["async-io", "blocking"] }
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+libc = "0.2"
+
 [dev-dependencies]
 dav-server = "0.7"
 hyper = { version = "1.4", features = ["full"] }

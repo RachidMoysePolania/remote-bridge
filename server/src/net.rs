@@ -3,10 +3,10 @@ use crate::{
     os::unmount_webdav_os,
     state::{
         format_bytes, hash_str, ActivityLevel, ActivityLog, ClientRegistry, ClientSession,
-        ClipboardSyncHandle, PeerBridgeEntry, PeerBridgeManager, PendingApproval, PendingRegistry,
-        ReverseTarget, ReverseTargetMap, SettingsStore, MAX_AUDIO_PACKET_BYTES,
-        MAX_CLIPBOARD_BYTES, MAX_FILE_LIST_BYTES, MAX_TELEMETRY_BYTES, MAX_UPLOAD_ACK_BYTES,
-        UPLOAD_CHUNK_SIZE,
+        ClipboardSyncHandle, ListenerState, ListenerStatus, PeerBridgeEntry, PeerBridgeManager,
+        PendingApproval, PendingRegistry, ReverseTarget, ReverseTargetMap, SettingsStore,
+        MAX_AUDIO_PACKET_BYTES, MAX_CLIPBOARD_BYTES, MAX_FILE_LIST_BYTES, MAX_TELEMETRY_BYTES,
+        MAX_UPLOAD_ACK_BYTES, UPLOAD_CHUNK_SIZE,
     },
 };
 use anyhow::Result;
@@ -49,18 +49,59 @@ pub async fn send_stream_header(send: &mut quinn::SendStream, req: &StreamReques
     Ok(())
 }
 
-/// Responde a sondas de autodescubrimiento LAN (UDP :4434)
-pub fn spawn_lan_discovery_beacon(
-    tokio_handle: &tokio::runtime::Handle,
+pub const LISTENER_RETRY_INTERVAL: Duration = Duration::from_secs(3);
+
+/// Abre el puerto QUIC. Si está ocupado lo publica en `status` y reintenta hasta conseguirlo.
+pub async fn bind_quic_endpoint(
+    server_config: quinn::ServerConfig,
+    listen_port: u16,
+    status: &ListenerStatus,
+    activity: &ActivityLog,
+    retry_interval: Duration,
+) -> quinn::Endpoint {
+    let addr: SocketAddr = ([0, 0, 0, 0], listen_port).into();
+    loop {
+        match quinn::Endpoint::server(server_config.clone(), addr) {
+            Ok(endpoint) => return endpoint,
+            Err(e) => {
+                let failed = ListenerState::Failed {
+                    port_in_use: e.kind() == std::io::ErrorKind::AddrInUse,
+                    detail: e.to_string(),
+                };
+                if status.get() != failed {
+                    activity.push(
+                        ActivityLevel::Error,
+                        format!("No se pudo abrir el puerto UDP {}: {}", listen_port, e),
+                    );
+                    status.set(failed);
+                }
+            }
+        }
+        tokio::time::sleep(retry_interval).await;
+    }
+}
+
+/// Responde a sondas de autodescubrimiento LAN (UDP :4434). Devuelve `false` si no pudo abrirlo.
+pub async fn start_lan_discovery_beacon(
     quic_port: u16,
     cert_fingerprint: String,
     activity: ActivityLog,
-) {
-    tokio_handle.spawn(async move {
-        let bind_addr: SocketAddr = ([0, 0, 0, 0], DISCOVERY_PORT).into();
-        let Ok(sock) = UdpSocket::bind(bind_addr).await else {
-            return;
-        };
+) -> bool {
+    let bind_addr: SocketAddr = ([0, 0, 0, 0], DISCOVERY_PORT).into();
+    let sock = match UdpSocket::bind(bind_addr).await {
+        Ok(sock) => sock,
+        Err(e) => {
+            activity.push(
+                ActivityLevel::Warn,
+                format!(
+                    "Autodescubrimiento LAN no disponible (UDP {}): {}",
+                    DISCOVERY_PORT, e
+                ),
+            );
+            return false;
+        }
+    };
+    tokio::spawn(async move {
         let hostname = std::env::var("COMPUTERNAME")
             .or_else(|_| std::env::var("HOSTNAME"))
             .unwrap_or_else(|_| "RemoteBridge-Server".to_string());
@@ -85,6 +126,7 @@ pub fn spawn_lan_discovery_beacon(
             }
         }
     });
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2499,6 +2541,44 @@ mod mesh_tests {
         peer_bridges.stop(socks_bridge.id);
         assert!(peer_bridges.list_summaries().is_empty());
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn busy_quic_port_is_reported_and_retried() -> Result<()> {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let dir = tempfile::tempdir()?;
+        let config = crate::tls::ServerTlsIdentity::load_or_generate(Some(dir.path()))?
+            .build_quinn_config()?;
+        let other_server = std::net::UdpSocket::bind("0.0.0.0:0")?;
+        let port = other_server.local_addr()?.port();
+        let dirty = Arc::new(AtomicBool::new(false));
+        let status = ListenerStatus::new(dirty.clone());
+        let activity = ActivityLog::new(dirty);
+
+        let bind = bind_quic_endpoint(
+            config,
+            port,
+            &status,
+            &activity,
+            Duration::from_millis(20),
+        );
+        tokio::pin!(bind);
+        assert!(tokio::time::timeout(Duration::from_millis(200), &mut bind)
+            .await
+            .is_err());
+        assert!(matches!(
+            status.get(),
+            ListenerState::Failed {
+                port_in_use: true,
+                ..
+            }
+        ));
+        assert_eq!(activity.snapshot().len(), 1, "retries are not logged again");
+
+        drop(other_server);
+        let endpoint = tokio::time::timeout(Duration::from_secs(5), bind).await?;
+        assert_eq!(endpoint.local_addr()?.port(), port);
         Ok(())
     }
 }
