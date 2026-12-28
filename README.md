@@ -234,7 +234,7 @@ You need a graphical Wayland or X11 session. On Arch / CachyOS, install `alsa-li
 
 | System | Notes |
 | :--- | :--- |
-| **Windows** | Use the official installer. Allow `server.exe` through Windows Defender Firewall when asked, for private and public networks. |
+| **Windows** | Use the official installer. The first time `server.exe` starts, Windows Defender Firewall may ask about it: choose **Allow access**. Until you do, Windows blocks clients, over Tailscale too, and **Cancel** keeps them blocked. Tick **Public networks** as well if clients also connect over a LAN that Windows marks as public. |
 | **macOS** | The App Store and the standalone versions both work. The `tailscale` command does not have to be installed separately. |
 | **Linux** | Install the package, then run `sudo systemctl enable --now tailscaled` and `sudo tailscale up`. Open the firewall as shown below. |
 | **Android, iOS** | Install the Tailscale app and turn the VPN on. |

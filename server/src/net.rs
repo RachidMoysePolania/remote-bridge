@@ -119,14 +119,24 @@ pub async fn start_lan_discovery_beacon(
             format!("Autodescubrimiento LAN activo en UDP :{}", DISCOVERY_PORT),
         );
 
-        let mut buf = [0u8; 256];
-        while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
-            if n >= DISCOVERY_MAGIC.len() && &buf[..DISCOVERY_MAGIC.len()] == DISCOVERY_MAGIC {
-                let _ = sock.send_to(&reply_bytes, peer).await;
-            }
-        }
+        answer_discovery(sock, &reply_bytes).await;
     });
     true
+}
+
+async fn answer_discovery(sock: UdpSocket, reply: &[u8]) {
+    let mut buf = [0u8; 256];
+    loop {
+        // Windows returns an error here for a client that already closed its socket and for a packet
+        // larger than `buf`. Neither may end discovery.
+        let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            continue;
+        };
+        if n >= DISCOVERY_MAGIC.len() && &buf[..DISCOVERY_MAGIC.len()] == DISCOVERY_MAGIC {
+            let _ = sock.send_to(reply, peer).await;
+        }
+    }
 }
 
 fn release_session(session: ClientSession, reverse_targets: &ReverseTargetMap) {
@@ -2693,6 +2703,42 @@ mod mesh_tests {
         assert!(
             !pending.contains_key(&id),
             "an abandoned request stayed listed"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn discovery_keeps_answering_after_a_closed_client_and_an_oversized_packet() -> Result<()>
+    {
+        let sock = UdpSocket::bind("127.0.0.1:0").await?;
+        let addr = sock.local_addr()?;
+        tokio::spawn(async move { answer_discovery(sock, b"reply").await });
+        let ask = || async move {
+            let client = UdpSocket::bind("127.0.0.1:0").await?;
+            client.send_to(DISCOVERY_MAGIC, addr).await?;
+            let mut buf = [0u8; 16];
+            let (n, _) =
+                tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut buf)).await??;
+            Ok::<_, anyhow::Error>(buf[..n].to_vec())
+        };
+        assert_eq!(ask().await?, b"reply");
+
+        let gone = std::net::UdpSocket::bind("127.0.0.1:0")?;
+        gone.send_to(DISCOVERY_MAGIC, addr)?;
+        drop(gone);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            ask().await.ok().as_deref(),
+            Some(&b"reply"[..]),
+            "closed client"
+        );
+
+        std::net::UdpSocket::bind("127.0.0.1:0")?.send_to(&[0; 300], addr)?;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            ask().await.ok().as_deref(),
+            Some(&b"reply"[..]),
+            "oversized packet"
         );
         Ok(())
     }

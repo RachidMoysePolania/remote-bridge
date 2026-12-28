@@ -1,6 +1,6 @@
 //! Drives the dialer against real QUIC servers and discovery responders on loopback addresses.
 //! 127.0.1.x plays the LAN and 127.0.2.x plays the overlay network.
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", windows))]
 
 use dialer::{DialError, DialRequest, Dialed, Dialer, PinStore, Target, Trust, Via};
 use protocol::{LanDiscoveryReply, DISCOVERY_MAGIC};
@@ -71,7 +71,12 @@ fn announce(ip: &str, discovery_port: u16, quic_port: u16, fp: &str) {
     .unwrap();
     std::thread::spawn(move || {
         let mut buf = [0u8; 256];
-        while let Ok((n, from)) = sock.recv_from(&mut buf) {
+        loop {
+            // Windows returns an error for a client that already closed its socket.
+            let Ok((n, from)) = sock.recv_from(&mut buf) else {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            };
             if &buf[..n] == DISCOVERY_MAGIC {
                 let _ = sock.send_to(&reply, from);
             }

@@ -1,5 +1,6 @@
 use protocol::{LanDiscoveryReply, DISCOVERY_MAGIC};
 use std::{
+    io::ErrorKind,
     net::{SocketAddr, UdpSocket},
     time::{Duration, Instant},
 };
@@ -50,8 +51,9 @@ pub fn probe(
         let (n, src) = match sock.recv_from(&mut buf) {
             Ok(received) => received,
             Err(e) => {
-                // Windows reports a peer's ICMP "port unreachable" here without waiting.
-                if e.kind() == std::io::ErrorKind::ConnectionReset {
+                // Other errors do not wait for the read timeout. For example, Windows reports a peer's
+                // ICMP "port unreachable" here.
+                if !matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) {
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 continue;

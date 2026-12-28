@@ -148,7 +148,8 @@ fn main() -> Result<()> {
             }
 
             if cfg.daemon {
-                if cfg.launched_from_app_bundle {
+                // Started at login, neither the macOS app nor the Windows client has an output.
+                if cfg.launched_from_app_bundle || cfg!(windows) {
                     autostart::redirect_stdio_to_log();
                 } else {
                     let _ = autostart::prepare_log_file();

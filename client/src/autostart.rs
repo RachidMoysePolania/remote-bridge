@@ -310,8 +310,26 @@ pub fn redirect_stdio_to_log() {
     }
 }
 
-#[cfg(not(unix))]
-pub fn redirect_stdio_to_log() {}
+#[cfg(windows)]
+pub fn redirect_stdio_to_log() {
+    use std::os::windows::io::{IntoRawHandle, RawHandle};
+    extern "system" {
+        fn SetStdHandle(nStdHandle: u32, hHandle: RawHandle) -> i32;
+    }
+    const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+    const STD_ERROR_HANDLE: u32 = -12i32 as u32;
+    let Ok(log_path) = prepare_log_file() else {
+        return;
+    };
+    if let Ok(file) = OpenOptions::new().create(true).append(true).open(&log_path) {
+        // The standard handles must stay open for as long as the process runs.
+        let handle = file.into_raw_handle();
+        unsafe {
+            let _ = SetStdHandle(STD_OUTPUT_HANDLE, handle);
+            let _ = SetStdHandle(STD_ERROR_HANDLE, handle);
+        }
+    }
+}
 
 fn default_webdav_root() -> PathBuf {
     let cwd = std::env::current_dir().ok();
