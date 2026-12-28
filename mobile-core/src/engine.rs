@@ -40,6 +40,7 @@ pub struct MobileStatus {
     pub terminal_active: bool,
     pub rdp_active: bool,
     pub screen_sharing_requested: bool,
+    pub tailscale_active: bool,
 }
 
 /// Incoming remote control input sent from the Server PC to this mobile device
@@ -132,7 +133,6 @@ pub struct MobileBridgeEngine {
     os_name: String,
     client_id: Uuid,
     status: Arc<Mutex<MobileStatus>>,
-    last_seen_fp: Arc<Mutex<Option<String>>>,
     telemetry: Arc<Mutex<SystemTelemetry>>,
     incoming_clipboard: Arc<Mutex<Option<String>>>,
     outgoing_clipboard_tx: Arc<Mutex<Option<mpsc::Sender<String>>>>,
@@ -175,7 +175,6 @@ impl MobileBridgeEngine {
             os_name,
             client_id,
             status,
-            last_seen_fp: Arc::new(Mutex::new(None)),
             telemetry: Arc::new(Mutex::new(SystemTelemetry::default())),
             incoming_clipboard: Arc::new(Mutex::new(None)),
             outgoing_clipboard_tx: Arc::new(Mutex::new(None)),
@@ -198,11 +197,11 @@ impl MobileBridgeEngine {
     ) -> Result<String> {
         self.disconnect();
 
-        let target_str = target.trim().to_string();
+        let mut target_str = target.trim().to_string();
         let token_opt = token
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        let fp_opt = fingerprint
+        let mut fp_opt = fingerprint
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         let known_path = self.data_dir.join("known_servers.txt");
@@ -219,7 +218,6 @@ impl MobileBridgeEngine {
                 fp_opt.clone(),
                 trust_new_cert,
                 known_path.clone(),
-                self.last_seen_fp.clone(),
             ))?;
 
             let dev = self.device_name.clone();
@@ -244,16 +242,20 @@ impl MobileBridgeEngine {
             })?;
 
             let resolved = link.resolved_target.clone();
+            let fingerprint = link.fingerprint.clone();
             if let Ok(mut g) = self.controller_link.lock() {
                 *g = Some(link);
             }
             if let Ok(mut st) = self.status.lock() {
                 st.controller_connected = true;
                 st.target = resolved.clone();
-                st.fingerprint = self.last_seen_fp.lock().ok().and_then(|g| g.clone());
+                st.fingerprint = Some(fingerprint.clone());
                 st.last_error = None;
             }
             summary_parts.push(format!("Controller connected ({})", resolved));
+            // The client link must reach this same server, without repeating a slow fallback.
+            target_str = resolved;
+            fp_opt = Some(fingerprint);
         }
 
         // 2. Mobile Client Mode (expose phone files, clipboard, and telemetry to Server PC)
@@ -263,7 +265,6 @@ impl MobileBridgeEngine {
                 fp_opt,
                 trust_new_cert,
                 known_path,
-                self.last_seen_fp.clone(),
             ))?;
 
             let info = ClientInfo {
@@ -290,6 +291,7 @@ impl MobileBridgeEngine {
             })?;
 
             let resolved = link.resolved_target.clone();
+            let fingerprint = link.fingerprint.clone();
             let (stop_tx, mut stop_rx) = watch::channel(false);
             if let Ok(mut g) = self.client_stop_tx.lock() {
                 *g = Some(stop_tx);
@@ -297,7 +299,7 @@ impl MobileBridgeEngine {
             if let Ok(mut st) = self.status.lock() {
                 st.client_connected = true;
                 st.target = resolved.clone();
-                st.fingerprint = self.last_seen_fp.lock().ok().and_then(|g| g.clone());
+                st.fingerprint = Some(fingerprint.clone());
                 st.last_error = None;
             }
 
@@ -366,7 +368,9 @@ impl MobileBridgeEngine {
     }
 
     pub fn status(&self) -> MobileStatus {
-        self.status.lock().map(|g| g.clone()).unwrap_or_default()
+        let mut status = self.status.lock().map(|g| g.clone()).unwrap_or_default();
+        status.tailscale_active = tailnet::interface_active();
+        status
     }
 
     pub fn update_telemetry(&self, t: SystemTelemetry) {

@@ -432,3 +432,40 @@ fn mobile_client_and_controller_e2e_roundtrip() {
     engine.disconnect();
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn token_stays_on_the_phone_when_the_certificate_does_not_match() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (ep, addr, fp) = rt.block_on(async { make_test_server_endpoint() });
+    let streams_opened = rt.spawn(async move {
+        let mut opened = 0;
+        while let Some(incoming) = ep.accept().await {
+            if let Ok(conn) = incoming.await {
+                opened += usize::from(conn.accept_bi().await.is_ok());
+                break;
+            }
+        }
+        opened
+    });
+
+    let tmp = std::env::temp_dir().join(format!("rb_mobile_pin_{}", Uuid::new_v4()));
+    let engine = MobileBridgeEngine::new(
+        tmp.join("data"),
+        tmp.join("shared"),
+        "Pixel".to_string(),
+        "android".to_string(),
+    )
+    .unwrap();
+    let by_name = format!("localhost:{}", addr.port());
+    let wrong = "AA:".repeat(31) + "AA";
+    let error = engine
+        .connect(&by_name, Some("secret"), Some(&wrong), false, false, true)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains(&fp) && error.contains("token was not sent"), "{error}");
+    assert!(!engine.status().controller_connected);
+
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!streams_opened.is_finished(), "the refused server saw a connection");
+    let _ = std::fs::remove_dir_all(tmp);
+}

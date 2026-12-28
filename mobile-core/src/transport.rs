@@ -1,32 +1,22 @@
 use anyhow::Result;
-use protocol::{
-    cert_fingerprint_sha256,
-    relay::{
-        RelayClientUrl, FRAME_DATA, FRAME_PING, FRAME_PONG, MAX_RELAY_DATAGRAM,
-        RELAY_UPGRADE_PROTOCOL,
-    },
-    LanDiscoveryReply, DISCOVERY_MAGIC, DISCOVERY_PORT,
+use dialer::{DialError, DialRequest, Dialer, Expectation, PinStore, Target, Trust};
+use protocol::relay::{
+    RelayClientUrl, FRAME_DATA, FRAME_PING, FRAME_PONG, MAX_RELAY_DATAGRAM, RELAY_UPGRADE_PROTOCOL,
 };
 use quinn::{
     udp::{RecvMeta, Transmit},
-    AsyncUdpSocket, ClientConfig, Connection, Endpoint, EndpointConfig, TokioRuntime, UdpPoller,
+    AsyncUdpSocket, Connection, Endpoint, EndpointConfig, TokioRuntime, UdpPoller,
 };
-use rustls::{
-    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
-    crypto::{verify_tls12_signature, verify_tls13_signature, WebPkiSupportedAlgorithms},
-    pki_types::{CertificateDer, ServerName, UnixTime},
-    DigitallySignedStruct, Error as RustlsError, SignatureScheme,
-};
+use rustls::pki_types::ServerName;
 use std::{
-    collections::BTreeMap,
-    fmt, fs,
+    fmt,
     io::{self, IoSliceMut},
-    net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::PathBuf,
     pin::Pin,
     sync::{Arc, Mutex},
     task::{Context, Poll},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -34,182 +24,6 @@ use tokio::{
     sync::{mpsc, watch},
 };
 use tokio_rustls::TlsConnector;
-
-#[derive(Debug)]
-struct MobileTofuVerifier {
-    server_key: String,
-    expected_fingerprint: Option<String>,
-    trust_new_cert: bool,
-    known_servers_path: PathBuf,
-    last_seen_fp: Arc<Mutex<Option<String>>>,
-    supported_algs: WebPkiSupportedAlgorithms,
-    lock: Mutex<()>,
-}
-
-impl MobileTofuVerifier {
-    fn normalize_fp(raw: &str) -> String {
-        raw.trim().to_uppercase().replace(['-', ' '], ":")
-    }
-
-    fn load_map(path: &PathBuf) -> BTreeMap<String, String> {
-        let mut map = BTreeMap::new();
-        if let Ok(raw) = fs::read_to_string(path) {
-            for line in raw.lines() {
-                if let Some((k, v)) = line.trim().split_once('=') {
-                    let k = k.trim();
-                    let v = Self::normalize_fp(v);
-                    if !k.is_empty() && !v.is_empty() {
-                        map.insert(k.to_string(), v);
-                    }
-                }
-            }
-        }
-        map
-    }
-
-    fn save_map(path: &PathBuf, map: &BTreeMap<String, String>) {
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let body = map
-            .iter()
-            .map(|(k, v)| format!("{}={}", k, v))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let _ = fs::write(path, body + "\n");
-    }
-}
-
-impl ServerCertVerifier for MobileTofuVerifier {
-    fn verify_server_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> Result<ServerCertVerified, RustlsError> {
-        let presented = cert_fingerprint_sha256(end_entity.as_ref());
-        if let Ok(mut g) = self.last_seen_fp.lock() {
-            *g = Some(presented.clone());
-        }
-
-        if let Some(ref exp) = self.expected_fingerprint {
-            let norm = Self::normalize_fp(exp);
-            if presented == norm {
-                return Ok(ServerCertVerified::assertion());
-            }
-            return Err(RustlsError::General(format!(
-                "TLS fingerprint mismatch: expected {}, got {}",
-                norm, presented
-            )));
-        }
-
-        if end_entity.as_ref() == protocol::SERVER_CERT_DER {
-            return Ok(ServerCertVerified::assertion());
-        }
-
-        let _guard = self.lock.lock().ok();
-        let mut map = Self::load_map(&self.known_servers_path);
-        if let Some(pinned) = map.get(&self.server_key) {
-            if pinned == &presented {
-                return Ok(ServerCertVerified::assertion());
-            }
-            if self.trust_new_cert {
-                map.insert(self.server_key.clone(), presented);
-                Self::save_map(&self.known_servers_path, &map);
-                return Ok(ServerCertVerified::assertion());
-            }
-            return Err(RustlsError::General(format!(
-                "Server TLS certificate changed for {} (expected {}, got {}). Enable Trust New Cert to update.",
-                self.server_key, pinned, presented
-            )));
-        }
-
-        map.insert(self.server_key.clone(), presented);
-        Self::save_map(&self.known_servers_path, &map);
-        Ok(ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, RustlsError> {
-        verify_tls12_signature(message, cert, dss, &self.supported_algs)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, RustlsError> {
-        verify_tls13_signature(message, cert, dss, &self.supported_algs)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.supported_algs.supported_schemes()
-    }
-}
-
-pub fn build_client_config(
-    server_key: String,
-    expected_fingerprint: Option<String>,
-    trust_new_cert: bool,
-    known_servers_path: PathBuf,
-    last_seen_fp: Arc<Mutex<Option<String>>>,
-) -> Result<ClientConfig> {
-    let provider = rustls::crypto::ring::default_provider();
-    let verifier = Arc::new(MobileTofuVerifier {
-        server_key,
-        expected_fingerprint,
-        trust_new_cert,
-        known_servers_path,
-        last_seen_fp,
-        supported_algs: provider.signature_verification_algorithms,
-        lock: Mutex::new(()),
-    });
-
-    let tls_cfg = rustls::ClientConfig::builder()
-        .dangerous()
-        .with_custom_certificate_verifier(verifier)
-        .with_no_client_auth();
-    let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls_cfg)?;
-    let mut cfg = ClientConfig::new(Arc::new(quic_crypto));
-
-    let mut transport = quinn::TransportConfig::default();
-    transport.keep_alive_interval(Some(Duration::from_secs(5)));
-    transport.max_concurrent_bidi_streams(256u32.into());
-    cfg.transport_config(Arc::new(transport));
-    Ok(cfg)
-}
-
-pub fn discover_lan_server(timeout: Duration) -> Option<(SocketAddr, LanDiscoveryReply)> {
-    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
-    let _ = sock.set_broadcast(true);
-    let _ = sock.set_read_timeout(Some(Duration::from_millis(250)));
-
-    let targets: [SocketAddr; 2] = [
-        ([255, 255, 255, 255], DISCOVERY_PORT).into(),
-        ([127, 0, 0, 1], DISCOVERY_PORT).into(),
-    ];
-
-    let deadline = Instant::now() + timeout;
-    let mut buf = [0u8; 2048];
-    while Instant::now() < deadline {
-        for t in &targets {
-            let _ = sock.send_to(DISCOVERY_MAGIC, t);
-        }
-        if let Ok((n, src)) = sock.recv_from(&mut buf) {
-            if let Ok(reply) = bincode::deserialize::<LanDiscoveryReply>(&buf[..n]) {
-                return Some((SocketAddr::new(src.ip(), reply.quic_port), reply));
-            }
-        }
-    }
-    None
-}
 
 trait AsyncByteStream: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncByteStream for T {}
@@ -339,6 +153,7 @@ pub struct QuicLink {
     pub endpoint: Endpoint,
     pub conn: Connection,
     pub resolved_target: String,
+    pub fingerprint: String,
     relay_stop: Option<watch::Sender<bool>>,
 }
 
@@ -351,15 +166,16 @@ impl Drop for QuicLink {
     }
 }
 
-/// Connects via Direct IP:PORT, LAN `auto` discovery, OR Global Public URL (`https://`, `http://`, `rb://`)
+/// Connects to an IP or host name (port optional), to a server found on the LAN (`auto` or empty),
+/// or through a public URL (`https://`, `http://`, `rb://`).
 pub async fn connect_quic_target(
     raw_target: &str,
     expected_fp: Option<String>,
     trust_new_cert: bool,
     known_servers_path: PathBuf,
-    last_seen_fp: Arc<Mutex<Option<String>>>,
 ) -> Result<QuicLink> {
     let trimmed = raw_target.trim();
+    let pins = PinStore::new(Some(known_servers_path));
 
     if trimmed.starts_with("https://")
         || trimmed.starts_with("http://")
@@ -367,13 +183,14 @@ pub async fn connect_quic_target(
         || trimmed.starts_with("rb+http://")
     {
         let parsed = RelayClientUrl::parse(trimmed).map_err(|e| anyhow::anyhow!(e))?;
-        let client_cfg = build_client_config(
-            parsed.original_url.clone(),
-            expected_fp,
-            trust_new_cert,
-            known_servers_path,
-            last_seen_fp,
-        )?;
+        let expectation = match expected_fp {
+            Some(fp) => Expectation::Exactly(fp),
+            None => Expectation::PinOrFirstUse {
+                replace_changed: trust_new_cert,
+            },
+        };
+        let (client_cfg, report) =
+            dialer::build_client_config(&parsed.original_url, expectation, &pins)?;
 
         let mut stream = tokio::time::timeout(Duration::from_secs(15), open_relay_stream(&parsed))
             .await
@@ -477,43 +294,59 @@ pub async fn connect_quic_target(
         let conn = endpoint
             .connect_with(client_cfg, remote_addr, "localhost")?
             .await?;
+        let fingerprint = report
+            .lock()
+            .ok()
+            .and_then(|r| r.presented.clone())
+            .unwrap_or_default();
 
         return Ok(QuicLink {
             endpoint,
             conn,
             resolved_target: parsed.original_url,
+            fingerprint,
             relay_stop: Some(stop_tx),
         });
     }
 
-    let addr: SocketAddr = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
-        let discovered =
-            tokio::task::spawn_blocking(|| discover_lan_server(Duration::from_secs(3)))
-                .await
-                .ok()
-                .flatten()
-                .ok_or_else(|| anyhow::anyhow!("No Remote Bridge server discovered on LAN"))?;
-        discovered.0
+    let target = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        Target::Auto { last_known: None }
     } else {
-        trimmed
-            .parse()
-            .map_err(|_| anyhow::anyhow!("Invalid server address (use IP:PORT, auto, or https://...): {}", trimmed))?
+        Target::Address(trimmed.parse().map_err(|_| {
+            anyhow::anyhow!(
+                "Invalid server address (use an IP, a host name, auto, or https://...): {}",
+                trimmed
+            )
+        })?)
     };
-
-    let client_cfg = build_client_config(
-        addr.to_string(),
-        expected_fp,
-        trust_new_cert,
-        known_servers_path,
-        last_seen_fp,
-    )?;
+    let request = DialRequest {
+        target,
+        fingerprint: expected_fp,
+        trust: if trust_new_cert {
+            Trust::ChangedCertificate
+        } else {
+            Trust::KnownOnly
+        },
+    };
     let endpoint = Endpoint::client("0.0.0.0:0".parse()?)?;
-    let conn = endpoint.connect_with(client_cfg, addr, "localhost")?.await?;
+    // Phones do not let apps list the tailnet, so there is no peer lister here.
+    let link = Dialer::new(pins, None)
+        .dial(&endpoint, &request, &|_| {})
+        .await
+        .map_err(|e| match e {
+            DialError::UnknownServer { .. } | DialError::FingerprintMismatch { .. } => {
+                anyhow::anyhow!(
+                    "{e}. The token was not sent. If this is your server, turn on \"Trust new or changed certificate\" and connect again."
+                )
+            }
+            other => other.into(),
+        })?;
 
     Ok(QuicLink {
         endpoint,
-        conn,
-        resolved_target: addr.to_string(),
+        conn: link.conn,
+        resolved_target: link.address,
+        fingerprint: link.fingerprint,
         relay_stop: None,
     })
 }
