@@ -150,19 +150,8 @@ jobs:
         run: cargo build --release -p server -p client -p relay
       - name: Package Linux release archives
         run: |
-          mkdir -p dist /tmp/linux-server /tmp/linux-client
-          cp target/release/server /tmp/linux-server/server
-          cp assets/icon.png /tmp/linux-server/remote-bridge.png
-          cp assets/icon.svg /tmp/linux-server/remote-bridge.svg
-          cat <<DESKTOP > /tmp/linux-server/remote-bridge-server.desktop
-          [Desktop Entry]
-          Type=Application
-          Name=Remote Bridge Server
-          Exec=server
-          Icon=remote-bridge
-          Categories=Network;RemoteAccess;
-          DESKTOP
-          tar -czf dist/remote-bridge-server-linux-x64.tar.gz -C /tmp/linux-server server remote-bridge.png remote-bridge.svg remote-bridge-server.desktop
+          mkdir -p dist /tmp/linux-client
+          ./packaging/linux/package-server.sh target/release/server dist/remote-bridge-server-linux-x64.tar.gz
 
           cp target/release/client /tmp/linux-client/client
           cp assets/icon.png /tmp/linux-client/remote-bridge.png

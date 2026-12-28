@@ -315,6 +315,43 @@ impl Default for ServerSettings {
     }
 }
 
+/// Estado real del puerto QUIC, para que la interfaz no anuncie un servidor que no escucha.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListenerState {
+    Starting,
+    Active { lan_discovery: bool },
+    Failed { port_in_use: bool, detail: String },
+}
+
+#[derive(Clone)]
+pub struct ListenerStatus {
+    state: Arc<Mutex<ListenerState>>,
+    ui_dirty: Arc<AtomicBool>,
+}
+
+impl ListenerStatus {
+    pub fn new(ui_dirty: Arc<AtomicBool>) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(ListenerState::Starting)),
+            ui_dirty,
+        }
+    }
+
+    pub fn get(&self) -> ListenerState {
+        self.state
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or(ListenerState::Starting)
+    }
+
+    pub fn set(&self, state: ListenerState) {
+        if let Ok(mut g) = self.state.lock() {
+            *g = state;
+        }
+        self.ui_dirty.store(true, Ordering::Release);
+    }
+}
+
 pub struct SettingsStore {
     settings: Mutex<ServerSettings>,
     path: Option<PathBuf>,
