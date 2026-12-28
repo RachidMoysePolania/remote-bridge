@@ -330,7 +330,12 @@ pub async fn connect_quic_target(
     };
     let endpoint = Endpoint::client("0.0.0.0:0".parse()?)?;
     // Phones do not let apps list the tailnet, so there is no peer lister here.
-    let link = Dialer::new(pins, None)
+    let mut dialer = Dialer::new(pins, None);
+    if !tailnet::interface_active() {
+        // A Tailscale address cannot answer now, so move on to the local network sooner.
+        dialer.attempt_timeout = Duration::from_secs(4);
+    }
+    let link = dialer
         .dial(&endpoint, &request, &|_| {})
         .await
         .map_err(|e| match e {
